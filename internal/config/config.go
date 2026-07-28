@@ -14,6 +14,7 @@ type Config struct {
 	RedisPassword string
 	RedisDB       int
 	QueueName     string
+	Concurrency   int
 }
 
 func Load() (Config, error) {
@@ -32,6 +33,11 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("REDIS_DB must be a non-negative integer")
 	}
 	cfg.RedisDB = db
+	concurrency, err := strconv.Atoi(envOrDefault("WORKER_CONCURRENCY", "2"))
+	if err != nil || concurrency < 1 || concurrency > 100 {
+		return Config{}, fmt.Errorf("WORKER_CONCURRENCY must be an integer between 1 and 100")
+	}
+	cfg.Concurrency = concurrency
 	return cfg, nil
 }
 

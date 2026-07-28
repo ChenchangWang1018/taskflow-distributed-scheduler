@@ -36,8 +36,9 @@ services:
       REDIS_PASSWORD: ""
       REDIS_DB: "0"
       TASK_QUEUE_NAME: taskflow:tasks
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-2}
     ports:
-      - "8080:8080"
+      - "${TASKFLOW_HOST_PORT:-8080}:8080"
     depends_on:
       postgres:
         condition: service_healthy

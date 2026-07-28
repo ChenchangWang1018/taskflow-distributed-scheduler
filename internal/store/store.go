@@ -13,12 +13,30 @@ import (
 
 var ErrNotFound = errors.New("task not found")
 
+type WorkerStatus string
+
+const (
+	WorkerActive  WorkerStatus = "ACTIVE"
+	WorkerStopped WorkerStatus = "STOPPED"
+)
+
+type WorkerRecord struct {
+	ID        string
+	Hostname  string
+	Status    WorkerStatus
+	StartedAt time.Time
+	LastSeen  time.Time
+	CreatedAt time.Time
+}
+
 type Store interface {
 	Create(context.Context, task.Task) (task.Task, error)
 	List(context.Context) ([]task.Task, error)
 	Get(context.Context, string) (task.Task, error)
 	Claim(context.Context, string) (task.Task, bool, error)
 	Complete(context.Context, string, task.Status, *string) error
+	RegisterWorker(context.Context, string, string) (WorkerRecord, error)
+	StopWorker(context.Context, string) error
 }
 
 type Postgres struct {
@@ -101,6 +119,35 @@ func (p *Postgres) Complete(ctx context.Context, id string, status task.Status, 
 	result, err := p.db.ExecContext(ctx, `UPDATE tasks SET status = $2, error_message = $3,
 		completed_at = $4, updated_at = $4 WHERE id = $1 AND status = 'RUNNING'`,
 		id, status, message, time.Now().UTC())
+	if err != nil {
+		return err
+	}
+	count, err := result.RowsAffected()
+	if err == nil && count == 0 {
+		return ErrNotFound
+	}
+	return err
+}
+
+func (p *Postgres) RegisterWorker(ctx context.Context, id, hostname string) (WorkerRecord, error) {
+	var worker WorkerRecord
+	var status string
+	err := p.db.QueryRowContext(ctx, `INSERT INTO workers (id, hostname, status)
+		VALUES ($1, $2, 'ACTIVE')
+		RETURNING id::text, hostname, status, started_at, last_seen, created_at`,
+		id, hostname,
+	).Scan(&worker.ID, &worker.Hostname, &status, &worker.StartedAt, &worker.LastSeen, &worker.CreatedAt)
+	if err != nil {
+		return WorkerRecord{}, err
+	}
+	worker.Status = WorkerStatus(status)
+	return worker, nil
+}
+
+func (p *Postgres) StopWorker(ctx context.Context, id string) error {
+	result, err := p.db.ExecContext(ctx, `UPDATE workers
+		SET status = 'STOPPED', last_seen = now()
+		WHERE id = $1 AND status = 'ACTIVE'`, id)
 	if err != nil {
 		return err
 	}

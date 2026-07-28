@@ -2,6 +2,7 @@ package queue
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -32,9 +33,17 @@ func (r *Redis) Push(ctx context.Context, id string) error {
 }
 
 func (r *Redis) Pop(ctx context.Context) (string, error) {
-	values, err := r.client.BLPop(ctx, 0*time.Second, r.name).Result()
-	if err != nil {
-		return "", err
+	for {
+		values, err := r.client.BLPop(ctx, time.Second, r.name).Result()
+		if errors.Is(err, redis.Nil) {
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		return values[1], nil
 	}
-	return values[1], nil
 }

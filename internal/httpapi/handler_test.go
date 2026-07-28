@@ -35,6 +35,10 @@ func (f *fakeStore) Claim(context.Context, string) (task.Task, bool, error) {
 	return task.Task{}, false, nil
 }
 func (f *fakeStore) Complete(context.Context, string, task.Status, *string) error { return nil }
+func (f *fakeStore) RegisterWorker(context.Context, string, string) (store.WorkerRecord, error) {
+	return store.WorkerRecord{}, nil
+}
+func (f *fakeStore) StopWorker(context.Context, string) error { return nil }
 
 type fakeQueue struct{ pushed string }
 
