@@ -33,8 +33,10 @@ type Store interface {
 	Create(context.Context, task.Task) (task.Task, error)
 	List(context.Context) ([]task.Task, error)
 	Get(context.Context, string) (task.Task, error)
-	Claim(context.Context, string) (task.Task, bool, error)
+	Claim(context.Context, string, string) (task.Task, bool, error)
 	Complete(context.Context, string, task.Status, *string) error
+	Fail(context.Context, string, string, time.Time) (task.Status, error)
+	ReadyRetries(context.Context, int) ([]string, error)
 	RegisterWorker(context.Context, string, string) (WorkerRecord, error)
 	StopWorker(context.Context, string) error
 }
@@ -57,13 +59,15 @@ func Open(ctx context.Context, url string) (*Postgres, error) {
 
 func (p *Postgres) Close() error { return p.db.Close() }
 
-const columns = `id::text, type, payload, status, error_message, created_at, updated_at, started_at, completed_at`
+const columns = `id::text, type, payload, status, error_message, created_at, updated_at,
+	started_at, completed_at, attempt_count, max_retries, next_attempt_at, worker_id::text`
 
 func scanTask(scanner interface{ Scan(...any) error }) (task.Task, error) {
 	var value task.Task
 	var status string
 	err := scanner.Scan(&value.ID, &value.Type, &value.Payload, &status, &value.ErrorMessage,
-		&value.CreatedAt, &value.UpdatedAt, &value.StartedAt, &value.CompletedAt)
+		&value.CreatedAt, &value.UpdatedAt, &value.StartedAt, &value.CompletedAt,
+		&value.AttemptCount, &value.MaxRetries, &value.NextAttemptAt, &value.WorkerID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return value, ErrNotFound
@@ -75,9 +79,9 @@ func scanTask(scanner interface{ Scan(...any) error }) (task.Task, error) {
 }
 
 func (p *Postgres) Create(ctx context.Context, value task.Task) (task.Task, error) {
-	row := p.db.QueryRowContext(ctx, `INSERT INTO tasks (id, type, payload, status)
-		VALUES ($1, $2, $3, $4) RETURNING `+columns,
-		value.ID, value.Type, []byte(value.Payload), value.Status)
+	row := p.db.QueryRowContext(ctx, `INSERT INTO tasks (id, type, payload, status, max_retries)
+		VALUES ($1, $2, $3, $4, $5) RETURNING `+columns,
+		value.ID, value.Type, []byte(value.Payload), value.Status, value.MaxRetries)
 	return scanTask(row)
 }
 
@@ -102,9 +106,11 @@ func (p *Postgres) Get(ctx context.Context, id string) (task.Task, error) {
 	return scanTask(p.db.QueryRowContext(ctx, `SELECT `+columns+` FROM tasks WHERE id = $1`, id))
 }
 
-func (p *Postgres) Claim(ctx context.Context, id string) (task.Task, bool, error) {
-	row := p.db.QueryRowContext(ctx, `UPDATE tasks SET status = 'RUNNING', started_at = now(), updated_at = now()
-		WHERE id = $1 AND status = 'PENDING' RETURNING `+columns, id)
+func (p *Postgres) Claim(ctx context.Context, id, workerID string) (task.Task, bool, error) {
+	row := p.db.QueryRowContext(ctx, `UPDATE tasks SET status = 'RUNNING',
+		attempt_count = attempt_count + 1, worker_id = $2, started_at = now(),
+		completed_at = NULL, next_attempt_at = NULL, updated_at = now()
+		WHERE id = $1 AND status = 'PENDING' RETURNING `+columns, id, workerID)
 	value, err := scanTask(row)
 	if errors.Is(err, ErrNotFound) {
 		return task.Task{}, false, nil
@@ -117,7 +123,8 @@ func (p *Postgres) Complete(ctx context.Context, id string, status task.Status, 
 		return fmt.Errorf("invalid completion status %q", status)
 	}
 	result, err := p.db.ExecContext(ctx, `UPDATE tasks SET status = $2, error_message = $3,
-		completed_at = $4, updated_at = $4 WHERE id = $1 AND status = 'RUNNING'`,
+		completed_at = $4, next_attempt_at = NULL, updated_at = $4
+		WHERE id = $1 AND status = 'RUNNING'`,
 		id, status, message, time.Now().UTC())
 	if err != nil {
 		return err
@@ -127,6 +134,53 @@ func (p *Postgres) Complete(ctx context.Context, id string, status task.Status, 
 		return ErrNotFound
 	}
 	return err
+}
+
+func (p *Postgres) Fail(ctx context.Context, id, message string, nextAttemptAt time.Time) (task.Status, error) {
+	var status string
+	err := p.db.QueryRowContext(ctx, `UPDATE tasks SET
+		status = CASE WHEN attempt_count <= max_retries THEN 'RETRYING' ELSE 'FAILED' END,
+		error_message = $2,
+		next_attempt_at = CASE WHEN attempt_count <= max_retries THEN $3::timestamptz ELSE NULL END,
+		completed_at = CASE WHEN attempt_count <= max_retries THEN NULL ELSE now() END,
+		updated_at = now()
+		WHERE id = $1 AND status = 'RUNNING'
+		RETURNING status`, id, message, nextAttemptAt).Scan(&status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	if err != nil {
+		return "", err
+	}
+	return task.ParseStatus(status)
+}
+
+func (p *Postgres) ReadyRetries(ctx context.Context, limit int) ([]string, error) {
+	rows, err := p.db.QueryContext(ctx, `WITH ready AS (
+			SELECT id FROM tasks
+			WHERE status = 'RETRYING' AND next_attempt_at <= now()
+			ORDER BY next_attempt_at
+			LIMIT $1
+			FOR UPDATE SKIP LOCKED
+		)
+		UPDATE tasks AS task
+		SET status = 'PENDING', next_attempt_at = NULL, updated_at = now()
+		FROM ready
+		WHERE task.id = ready.id AND task.status = 'RETRYING'
+		RETURNING task.id::text`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	ids := make([]string, 0)
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
 }
 
 func (p *Postgres) RegisterWorker(ctx context.Context, id, hostname string) (WorkerRecord, error) {

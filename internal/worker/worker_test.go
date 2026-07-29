@@ -64,7 +64,7 @@ func (s *memoryStore) Get(_ context.Context, id string) (task.Task, error) {
 	return value, nil
 }
 
-func (s *memoryStore) Claim(_ context.Context, id string) (task.Task, bool, error) {
+func (s *memoryStore) Claim(_ context.Context, id, workerID string) (task.Task, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	value, ok := s.tasks[id]
@@ -72,9 +72,49 @@ func (s *memoryStore) Claim(_ context.Context, id string) (task.Task, bool, erro
 		return task.Task{}, false, nil
 	}
 	value.Status = task.StatusRunning
+	value.AttemptCount++
+	value.WorkerID = &workerID
 	s.tasks[id] = value
 	s.claims[id]++
 	return value, true, nil
+}
+
+func (s *memoryStore) Fail(_ context.Context, id, message string, nextAttemptAt time.Time) (task.Status, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	value, ok := s.tasks[id]
+	if !ok || value.Status != task.StatusRunning {
+		return "", store.ErrNotFound
+	}
+	value.ErrorMessage = &message
+	if value.AttemptCount <= value.MaxRetries {
+		value.Status = task.StatusRetrying
+		value.NextAttemptAt = &nextAttemptAt
+	} else {
+		value.Status = task.StatusFailed
+		value.NextAttemptAt = nil
+	}
+	s.tasks[id] = value
+	return value.Status, nil
+}
+
+func (s *memoryStore) ReadyRetries(_ context.Context, limit int) ([]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ids := make([]string, 0)
+	now := time.Now()
+	for id, value := range s.tasks {
+		if len(ids) == limit {
+			break
+		}
+		if value.Status == task.StatusRetrying && value.NextAttemptAt != nil && !value.NextAttemptAt.After(now) {
+			value.Status = task.StatusPending
+			value.NextAttemptAt = nil
+			s.tasks[id] = value
+			ids = append(ids, id)
+		}
+	}
+	return ids, nil
 }
 
 func (s *memoryStore) Complete(_ context.Context, id string, status task.Status, _ *string) error {
@@ -137,7 +177,17 @@ func testTask(id string) task.Task {
 }
 
 func newTestWorker(tasks store.Store, tasksQueue *channelQueue, id string, concurrency int) *Worker {
-	return New(tasks, tasksQueue, log.New(io.Discard, "", 0), id, "worker-"+id, "test-host", concurrency)
+	return New(
+		tasks,
+		tasksQueue,
+		log.New(io.Discard, "", 0),
+		id,
+		"worker-"+id,
+		"test-host",
+		concurrency,
+		time.Second,
+		time.Minute,
+	)
 }
 
 func TestWorkerRegistrationAndGracefulStop(t *testing.T) {
@@ -178,7 +228,7 @@ func TestAtomicClaimAllowsOnlyOneClaim(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, ok, err := tasks.Claim(context.Background(), "task-1")
+			_, ok, err := tasks.Claim(context.Background(), "task-1", "worker")
 			if err != nil {
 				t.Errorf("Claim() error = %v", err)
 			}
@@ -227,6 +277,48 @@ func TestTwoWorkersDoNotExecuteSameTask(t *testing.T) {
 	}
 	if tasks.claims["task-1"] != 1 {
 		t.Fatalf("task claims = %d, want 1", tasks.claims["task-1"])
+	}
+}
+
+func TestFailureTransitionsToRetryingWhenRetriesRemain(t *testing.T) {
+	value := testTask("retry-task")
+	value.Type = "always_fail"
+	value.Payload = json.RawMessage(`{"duration_seconds":0}`)
+	value.MaxRetries = 1
+	tasks := newMemoryStore(value)
+	worker := newTestWorker(tasks, &channelQueue{ids: make(chan string)}, "retry-worker", 1)
+	worker.sleep = func(context.Context, time.Duration) error { return nil }
+
+	if err := worker.Execute(context.Background(), value.ID); err != nil {
+		t.Fatal(err)
+	}
+	got, err := tasks.Get(context.Background(), value.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != task.StatusRetrying || got.AttemptCount != 1 || got.NextAttemptAt == nil {
+		t.Fatalf("unexpected retry state: %#v", got)
+	}
+}
+
+func TestFailureTransitionsToFailedWhenRetriesExhausted(t *testing.T) {
+	value := testTask("failed-task")
+	value.Type = "always_fail"
+	value.Payload = json.RawMessage(`{"duration_seconds":0}`)
+	value.MaxRetries = 0
+	tasks := newMemoryStore(value)
+	worker := newTestWorker(tasks, &channelQueue{ids: make(chan string)}, "failure-worker", 1)
+	worker.sleep = func(context.Context, time.Duration) error { return nil }
+
+	if err := worker.Execute(context.Background(), value.ID); err != nil {
+		t.Fatal(err)
+	}
+	got, err := tasks.Get(context.Background(), value.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != task.StatusFailed || got.AttemptCount != 1 || got.NextAttemptAt != nil {
+		t.Fatalf("unexpected terminal state: %#v", got)
 	}
 }
 

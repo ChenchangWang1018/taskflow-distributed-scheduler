@@ -5,16 +5,20 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"time"
 )
 
 type Config struct {
-	APIPort       string
-	DatabaseURL   string
-	RedisAddr     string
-	RedisPassword string
-	RedisDB       int
-	QueueName     string
-	Concurrency   int
+	APIPort           string
+	DatabaseURL       string
+	RedisAddr         string
+	RedisPassword     string
+	RedisDB           int
+	QueueName         string
+	Concurrency       int
+	RetryBaseDelay    time.Duration
+	RetryMaxDelay     time.Duration
+	RetryPollInterval time.Duration
 }
 
 func Load() (Config, error) {
@@ -38,6 +42,24 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("WORKER_CONCURRENCY must be an integer between 1 and 100")
 	}
 	cfg.Concurrency = concurrency
+	baseDelay, err := positiveSeconds("RETRY_BASE_DELAY_SECONDS", 2)
+	if err != nil {
+		return Config{}, err
+	}
+	maxDelay, err := positiveSeconds("RETRY_MAX_DELAY_SECONDS", 60)
+	if err != nil {
+		return Config{}, err
+	}
+	pollInterval, err := positiveSeconds("RETRY_POLL_INTERVAL_SECONDS", 1)
+	if err != nil {
+		return Config{}, err
+	}
+	if maxDelay < baseDelay {
+		return Config{}, errors.New("RETRY_MAX_DELAY_SECONDS must be greater than or equal to RETRY_BASE_DELAY_SECONDS")
+	}
+	cfg.RetryBaseDelay = baseDelay
+	cfg.RetryMaxDelay = maxDelay
+	cfg.RetryPollInterval = pollInterval
 	return cfg, nil
 }
 
@@ -46,4 +68,12 @@ func envOrDefault(key, fallback string) string {
 		return value
 	}
 	return fallback
+}
+
+func positiveSeconds(key string, fallback int) (time.Duration, error) {
+	value, err := strconv.Atoi(envOrDefault(key, strconv.Itoa(fallback)))
+	if err != nil || value < 1 {
+		return 0, fmt.Errorf("%s must be a positive integer", key)
+	}
+	return time.Duration(value) * time.Second, nil
 }

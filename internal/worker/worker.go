@@ -13,20 +13,30 @@ import (
 )
 
 type Worker struct {
-	store  store.Store
-	queue  queue.Queue
-	logger *log.Logger
-	sleep  func(context.Context, time.Duration) error
-	id     string
-	name   string
-	host   string
-	limit  int
+	store          store.Store
+	queue          queue.Queue
+	logger         *log.Logger
+	sleep          func(context.Context, time.Duration) error
+	id             string
+	name           string
+	host           string
+	limit          int
+	retryBaseDelay time.Duration
+	retryMaxDelay  time.Duration
 }
 
-func New(tasks store.Store, tasksQueue queue.Queue, logger *log.Logger, id, name, hostname string, concurrency int) *Worker {
+func New(
+	tasks store.Store,
+	tasksQueue queue.Queue,
+	logger *log.Logger,
+	id, name, hostname string,
+	concurrency int,
+	retryBaseDelay, retryMaxDelay time.Duration,
+) *Worker {
 	return &Worker{
 		store: tasks, queue: tasksQueue, logger: logger,
 		id: id, name: name, host: hostname, limit: concurrency,
+		retryBaseDelay: retryBaseDelay, retryMaxDelay: retryMaxDelay,
 		sleep: func(ctx context.Context, duration time.Duration) error {
 			timer := time.NewTimer(duration)
 			defer timer.Stop()
@@ -89,7 +99,7 @@ func (w *Worker) Run(ctx context.Context) (runErr error) {
 }
 
 func (w *Worker) Execute(ctx context.Context, id string) error {
-	value, claimed, err := w.store.Claim(ctx, id)
+	value, claimed, err := w.store.Claim(ctx, id, w.id)
 	if err != nil {
 		return fmt.Errorf("claim: %w", err)
 	}
@@ -97,23 +107,25 @@ func (w *Worker) Execute(ctx context.Context, id string) error {
 		w.logger.Printf("%s failed to claim task %s because it was already running or completed", w.name, id)
 		return nil
 	}
-	w.logger.Printf("%s claimed task %s", w.name, id)
-	w.logger.Printf("%s processing task %s", w.name, id)
-	payload, err := task.ParseSleepPayload(value.Payload)
-	if err == nil && value.Type != "sleep" {
-		err = fmt.Errorf("unsupported task type %q", value.Type)
-	}
-	if err == nil {
-		err = w.sleep(ctx, time.Duration(payload.DurationSeconds)*time.Second)
-	}
+	w.logger.Printf("%s claimed task %s attempt %d", w.name, id, value.AttemptCount)
+	w.logger.Printf("%s processing task %s attempt %d", w.name, id, value.AttemptCount)
+	err = task.Execute(ctx, value, w.sleep)
 	if err != nil {
 		message := err.Error()
 		completionCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		if updateErr := w.store.Complete(completionCtx, id, task.StatusFailed, &message); updateErr != nil {
-			return fmt.Errorf("execute: %v; mark failed: %w", err, updateErr)
+		delay := task.Backoff(value.AttemptCount, w.retryBaseDelay, w.retryMaxDelay)
+		nextAttemptAt := time.Now().UTC().Add(delay)
+		status, updateErr := w.store.Fail(completionCtx, id, message, nextAttemptAt)
+		if updateErr != nil {
+			return fmt.Errorf("execute: %v; record failure: %w", err, updateErr)
 		}
-		w.logger.Printf("%s task %s failed: %v", w.name, id, err)
+		w.logger.Printf("%s task %s failed on attempt %d: %v", w.name, id, value.AttemptCount, err)
+		if status == task.StatusRetrying {
+			w.logger.Printf("task %s scheduled for retry at %s", id, nextAttemptAt.Format(time.RFC3339))
+		} else {
+			w.logger.Printf("%s task %s exhausted retries and is FAILED", w.name, id)
+		}
 		return nil
 	}
 	completionCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -121,6 +133,6 @@ func (w *Worker) Execute(ctx context.Context, id string) error {
 	if err := w.store.Complete(completionCtx, id, task.StatusSucceeded, nil); err != nil {
 		return fmt.Errorf("mark succeeded: %w", err)
 	}
-	w.logger.Printf("%s task %s succeeded", w.name, id)
+	w.logger.Printf("%s task %s succeeded on attempt %d", w.name, id, value.AttemptCount)
 	return nil
 }

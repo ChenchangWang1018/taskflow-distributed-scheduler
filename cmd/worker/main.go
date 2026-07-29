@@ -42,7 +42,17 @@ func main() {
 	if err := tasksQueue.Ping(ctx); err != nil {
 		logger.Fatalf("%s connect to Redis: %v", workerName, err)
 	}
-	if err := workerapp.New(tasks, tasksQueue, logger, workerID, workerName, hostname, cfg.Concurrency).Run(ctx); err != nil {
+	if err := workerapp.New(
+		tasks,
+		tasksQueue,
+		logger,
+		workerID,
+		workerName,
+		hostname,
+		cfg.Concurrency,
+		cfg.RetryBaseDelay,
+		cfg.RetryMaxDelay,
+	).Run(ctx); err != nil {
 		logger.Fatalf("%s %v", workerName, err)
 	}
 	logger.Printf("%s stopped", workerName)

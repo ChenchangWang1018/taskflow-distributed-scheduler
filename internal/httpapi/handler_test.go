@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/ChenchangWang1018/taskflow-distributed-scheduler/internal/store"
 	"github.com/ChenchangWang1018/taskflow-distributed-scheduler/internal/task"
@@ -31,10 +32,14 @@ func (f *fakeStore) Get(_ context.Context, id string) (task.Task, error) {
 	}
 	return task.Task{}, store.ErrNotFound
 }
-func (f *fakeStore) Claim(context.Context, string) (task.Task, bool, error) {
+func (f *fakeStore) Claim(context.Context, string, string) (task.Task, bool, error) {
 	return task.Task{}, false, nil
 }
 func (f *fakeStore) Complete(context.Context, string, task.Status, *string) error { return nil }
+func (f *fakeStore) Fail(context.Context, string, string, time.Time) (task.Status, error) {
+	return task.StatusFailed, nil
+}
+func (f *fakeStore) ReadyRetries(context.Context, int) ([]string, error) { return nil, nil }
 func (f *fakeStore) RegisterWorker(context.Context, string, string) (store.WorkerRecord, error) {
 	return store.WorkerRecord{}, nil
 }
@@ -79,5 +84,20 @@ func TestCreateTaskRejectsInvalidPayload(t *testing.T) {
 	handler.ServeHTTP(response, request)
 	if response.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, want %d", response.Code, http.StatusBadRequest)
+	}
+}
+
+func TestCreateTaskAcceptsMaxRetries(t *testing.T) {
+	tasks := &fakeStore{}
+	handler := NewHandler(tasks, &fakeQueue{}, log.New(io.Discard, "", 0))
+	body := bytes.NewBufferString(`{"type":"sleep","payload":{"duration_seconds":1},"max_retries":3}`)
+	request := httptest.NewRequest(http.MethodPost, "/api/tasks", body)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want %d; body=%s", response.Code, http.StatusCreated, response.Body.String())
+	}
+	if tasks.created.MaxRetries != 3 {
+		t.Fatalf("max_retries = %d, want 3", tasks.created.MaxRetries)
 	}
 }

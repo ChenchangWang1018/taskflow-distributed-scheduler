@@ -37,6 +37,9 @@ services:
       REDIS_DB: "0"
       TASK_QUEUE_NAME: taskflow:tasks
       WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-2}
+      RETRY_BASE_DELAY_SECONDS: ${RETRY_BASE_DELAY_SECONDS:-2}
+      RETRY_MAX_DELAY_SECONDS: ${RETRY_MAX_DELAY_SECONDS:-60}
+      RETRY_POLL_INTERVAL_SECONDS: ${RETRY_POLL_INTERVAL_SECONDS:-1}
     ports:
       - "${TASKFLOW_HOST_PORT:-8080}:8080"
     depends_on:
@@ -54,6 +57,19 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.worker
+    environment: *taskflow_environment
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+
+  scheduler:
+    build:
+      context: .
+      dockerfile: Dockerfile.scheduler
     environment: *taskflow_environment
     depends_on:
       postgres:

@@ -1,8 +1,10 @@
 package task
 
 import (
+	"context"
 	"encoding/json"
 	"testing"
+	"time"
 )
 
 func TestCreateRequestValidate(t *testing.T) {
@@ -28,13 +30,91 @@ func TestCreateRequestValidate(t *testing.T) {
 }
 
 func TestParseStatus(t *testing.T) {
-	for _, value := range []string{"PENDING", "RUNNING", "SUCCEEDED", "FAILED"} {
+	for _, value := range []string{"PENDING", "RUNNING", "RETRYING", "SUCCEEDED", "FAILED"} {
 		if _, err := ParseStatus(value); err != nil {
 			t.Errorf("ParseStatus(%q): %v", value, err)
 		}
 	}
-	if _, err := ParseStatus("RETRYING"); err == nil {
-		t.Fatal("ParseStatus(RETRYING) expected an error")
+	if _, err := ParseStatus("CANCELLED"); err == nil {
+		t.Fatal("ParseStatus(CANCELLED) expected an error")
+	}
+}
+
+func TestMaxRetriesValidation(t *testing.T) {
+	payload := json.RawMessage(`{"duration_seconds":1}`)
+	for _, retries := range []int{0, 1, 10} {
+		if err := (CreateRequest{Type: "sleep", Payload: payload, MaxRetries: retries}).Validate(); err != nil {
+			t.Errorf("max_retries %d rejected: %v", retries, err)
+		}
+	}
+	for _, retries := range []int{-1, 11} {
+		if err := (CreateRequest{Type: "sleep", Payload: payload, MaxRetries: retries}).Validate(); err == nil {
+			t.Errorf("max_retries %d was accepted", retries)
+		}
+	}
+}
+
+func TestFlakyPayloadValidation(t *testing.T) {
+	value, err := ParseFlakyPayload(json.RawMessage(`{"fail_until_attempt":2}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if value.FailUntilAttempt != 2 || value.DurationSeconds != 1 {
+		t.Fatalf("unexpected payload: %#v", value)
+	}
+	for _, payload := range []string{
+		`{"fail_until_attempt":0}`,
+		`{"fail_until_attempt":12}`,
+		`{"fail_until_attempt":2,"duration_seconds":31}`,
+	} {
+		if _, err := ParseFlakyPayload(json.RawMessage(payload)); err == nil {
+			t.Errorf("invalid payload accepted: %s", payload)
+		}
+	}
+}
+
+func TestFlakyTaskFailsUntilConfiguredAttempt(t *testing.T) {
+	value := Task{
+		Type:    "flaky",
+		Payload: json.RawMessage(`{"fail_until_attempt":2,"duration_seconds":0}`),
+	}
+	noSleep := func(context.Context, time.Duration) error { return nil }
+	for attempt := 1; attempt <= 3; attempt++ {
+		value.AttemptCount = attempt
+		err := Execute(context.Background(), value, noSleep)
+		if attempt <= 2 && err == nil {
+			t.Errorf("attempt %d succeeded, want failure", attempt)
+		}
+		if attempt == 3 && err != nil {
+			t.Errorf("attempt 3 failed: %v", err)
+		}
+	}
+}
+
+func TestAlwaysFailTask(t *testing.T) {
+	value := Task{Type: "always_fail", Payload: json.RawMessage(`{"duration_seconds":0}`), AttemptCount: 1}
+	err := Execute(context.Background(), value, func(context.Context, time.Duration) error { return nil })
+	if err == nil {
+		t.Fatal("always_fail task succeeded")
+	}
+}
+
+func TestBackoff(t *testing.T) {
+	base, maximum := 2*time.Second, 10*time.Second
+	tests := []struct {
+		attempt int
+		want    time.Duration
+	}{
+		{1, 2 * time.Second},
+		{2, 4 * time.Second},
+		{3, 8 * time.Second},
+		{4, 10 * time.Second},
+		{10, 10 * time.Second},
+	}
+	for _, test := range tests {
+		if got := Backoff(test.attempt, base, maximum); got != test.want {
+			t.Errorf("Backoff(%d) = %s, want %s", test.attempt, got, test.want)
+		}
 	}
 }
 

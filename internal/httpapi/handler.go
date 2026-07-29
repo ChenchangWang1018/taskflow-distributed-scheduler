@@ -58,6 +58,7 @@ func (h *Handler) createTask(w http.ResponseWriter, r *http.Request) {
 	}
 	created, err := h.store.Create(r.Context(), task.Task{
 		ID: id, Type: request.Type, Payload: request.Payload, Status: task.StatusPending,
+		MaxRetries: request.MaxRetries,
 	})
 	if err != nil {
 		h.internalError(w, "create task", err)
