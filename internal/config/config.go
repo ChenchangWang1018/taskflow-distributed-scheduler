@@ -9,16 +9,19 @@ import (
 )
 
 type Config struct {
-	APIPort           string
-	DatabaseURL       string
-	RedisAddr         string
-	RedisPassword     string
-	RedisDB           int
-	QueueName         string
-	Concurrency       int
-	RetryBaseDelay    time.Duration
-	RetryMaxDelay     time.Duration
-	RetryPollInterval time.Duration
+	APIPort             string
+	DatabaseURL         string
+	RedisAddr           string
+	RedisPassword       string
+	RedisDB             int
+	QueueName           string
+	Concurrency         int
+	RetryBaseDelay      time.Duration
+	RetryMaxDelay       time.Duration
+	RetryPollInterval   time.Duration
+	HeartbeatInterval   time.Duration
+	OfflineThreshold    time.Duration
+	MonitorPollInterval time.Duration
 }
 
 func Load() (Config, error) {
@@ -60,6 +63,24 @@ func Load() (Config, error) {
 	cfg.RetryBaseDelay = baseDelay
 	cfg.RetryMaxDelay = maxDelay
 	cfg.RetryPollInterval = pollInterval
+	heartbeatInterval, err := positiveSeconds("WORKER_HEARTBEAT_INTERVAL_SECONDS", 5)
+	if err != nil {
+		return Config{}, err
+	}
+	offlineThreshold, err := positiveSeconds("WORKER_OFFLINE_THRESHOLD_SECONDS", 15)
+	if err != nil {
+		return Config{}, err
+	}
+	monitorPollInterval, err := positiveSeconds("WORKER_MONITOR_POLL_INTERVAL_SECONDS", 5)
+	if err != nil {
+		return Config{}, err
+	}
+	if offlineThreshold < 2*heartbeatInterval {
+		return Config{}, errors.New("WORKER_OFFLINE_THRESHOLD_SECONDS must be at least twice WORKER_HEARTBEAT_INTERVAL_SECONDS")
+	}
+	cfg.HeartbeatInterval = heartbeatInterval
+	cfg.OfflineThreshold = offlineThreshold
+	cfg.MonitorPollInterval = monitorPollInterval
 	return cfg, nil
 }
 

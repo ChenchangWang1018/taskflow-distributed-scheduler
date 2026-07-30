@@ -18,6 +18,7 @@ type WorkerStatus string
 const (
 	WorkerActive  WorkerStatus = "ACTIVE"
 	WorkerStopped WorkerStatus = "STOPPED"
+	WorkerOffline WorkerStatus = "OFFLINE"
 )
 
 type WorkerRecord struct {
@@ -38,6 +39,8 @@ type Store interface {
 	Fail(context.Context, string, string, time.Time) (task.Status, error)
 	ReadyRetries(context.Context, int) ([]string, error)
 	RegisterWorker(context.Context, string, string) (WorkerRecord, error)
+	UpdateWorkerHeartbeat(context.Context, string) (bool, error)
+	MarkStaleWorkersOffline(context.Context, time.Duration) ([]WorkerRecord, error)
 	StopWorker(context.Context, string) error
 }
 
@@ -198,10 +201,45 @@ func (p *Postgres) RegisterWorker(ctx context.Context, id, hostname string) (Wor
 	return worker, nil
 }
 
+func (p *Postgres) UpdateWorkerHeartbeat(ctx context.Context, id string) (bool, error) {
+	result, err := p.db.ExecContext(ctx, `UPDATE workers
+		SET last_seen = now()
+		WHERE id = $1 AND status = 'ACTIVE'`, id)
+	if err != nil {
+		return false, err
+	}
+	count, err := result.RowsAffected()
+	return count == 1, err
+}
+
+func (p *Postgres) MarkStaleWorkersOffline(ctx context.Context, threshold time.Duration) ([]WorkerRecord, error) {
+	rows, err := p.db.QueryContext(ctx, `UPDATE workers
+		SET status = 'OFFLINE'
+		WHERE status = 'ACTIVE'
+		  AND last_seen < now() - ($1 * interval '1 microsecond')
+		RETURNING id::text, hostname, status, started_at, last_seen, created_at`,
+		threshold.Microseconds())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	workers := make([]WorkerRecord, 0)
+	for rows.Next() {
+		var worker WorkerRecord
+		var status string
+		if err := rows.Scan(&worker.ID, &worker.Hostname, &status, &worker.StartedAt, &worker.LastSeen, &worker.CreatedAt); err != nil {
+			return nil, err
+		}
+		worker.Status = WorkerStatus(status)
+		workers = append(workers, worker)
+	}
+	return workers, rows.Err()
+}
+
 func (p *Postgres) StopWorker(ctx context.Context, id string) error {
 	result, err := p.db.ExecContext(ctx, `UPDATE workers
 		SET status = 'STOPPED', last_seen = now()
-		WHERE id = $1 AND status = 'ACTIVE'`, id)
+		WHERE id = $1 AND status IN ('ACTIVE', 'OFFLINE')`, id)
 	if err != nil {
 		return err
 	}

@@ -43,6 +43,12 @@ func (f *fakeStore) ReadyRetries(context.Context, int) ([]string, error) { retur
 func (f *fakeStore) RegisterWorker(context.Context, string, string) (store.WorkerRecord, error) {
 	return store.WorkerRecord{}, nil
 }
+func (f *fakeStore) UpdateWorkerHeartbeat(context.Context, string) (bool, error) {
+	return true, nil
+}
+func (f *fakeStore) MarkStaleWorkersOffline(context.Context, time.Duration) ([]store.WorkerRecord, error) {
+	return nil, nil
+}
 func (f *fakeStore) StopWorker(context.Context, string) error { return nil }
 
 type fakeQueue struct{ pushed string }

@@ -13,16 +13,17 @@ import (
 )
 
 type Worker struct {
-	store          store.Store
-	queue          queue.Queue
-	logger         *log.Logger
-	sleep          func(context.Context, time.Duration) error
-	id             string
-	name           string
-	host           string
-	limit          int
-	retryBaseDelay time.Duration
-	retryMaxDelay  time.Duration
+	store             store.Store
+	queue             queue.Queue
+	logger            *log.Logger
+	sleep             func(context.Context, time.Duration) error
+	id                string
+	name              string
+	host              string
+	limit             int
+	retryBaseDelay    time.Duration
+	retryMaxDelay     time.Duration
+	heartbeatInterval time.Duration
 }
 
 func New(
@@ -32,11 +33,13 @@ func New(
 	id, name, hostname string,
 	concurrency int,
 	retryBaseDelay, retryMaxDelay time.Duration,
+	heartbeatInterval time.Duration,
 ) *Worker {
 	return &Worker{
 		store: tasks, queue: tasksQueue, logger: logger,
 		id: id, name: name, host: hostname, limit: concurrency,
 		retryBaseDelay: retryBaseDelay, retryMaxDelay: retryMaxDelay,
+		heartbeatInterval: heartbeatInterval,
 		sleep: func(ctx context.Context, duration time.Duration) error {
 			timer := time.NewTimer(duration)
 			defer timer.Stop()
@@ -55,7 +58,16 @@ func (w *Worker) Run(ctx context.Context) (runErr error) {
 		return fmt.Errorf("register worker: %w", err)
 	}
 	w.logger.Printf("%s registered with concurrency %d", w.name, w.limit)
+	heartbeatCtx, stopHeartbeat := context.WithCancel(ctx)
+	var heartbeat sync.WaitGroup
+	heartbeat.Add(1)
+	go func() {
+		defer heartbeat.Done()
+		w.runHeartbeat(heartbeatCtx)
+	}()
 	defer func() {
+		stopHeartbeat()
+		heartbeat.Wait()
 		stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		if err := w.store.StopWorker(stopCtx, w.id); err != nil {
@@ -95,6 +107,28 @@ func (w *Worker) Run(ctx context.Context) (runErr error) {
 				w.logger.Printf("%s task %s processing error: %v", w.name, id, err)
 			}
 		}()
+	}
+}
+
+func (w *Worker) runHeartbeat(ctx context.Context) {
+	ticker := time.NewTicker(w.heartbeatInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			updated, err := w.store.UpdateWorkerHeartbeat(ctx, w.id)
+			if err != nil {
+				if ctx.Err() == nil {
+					w.logger.Printf("%s heartbeat update failed: %v", w.name, err)
+				}
+				continue
+			}
+			if !updated {
+				w.logger.Printf("%s heartbeat update failed: worker is no longer ACTIVE", w.name)
+			}
+		}
 	}
 }
 

@@ -4,7 +4,7 @@
 
 TaskFlow is a distributed asynchronous task execution system built with Go, PostgreSQL, and Redis. It separates task submission from execution, distributes queued work across independent worker processes, and prevents duplicate execution through atomic PostgreSQL task claiming.
 
-The current implementation covers Phase 1, Phase 2, and Phase 3A retries. It is an educational portfolio project, not a production-ready or fully fault-tolerant task platform.
+The current implementation covers Phase 1, Phase 2, Phase 3A retries, and Phase 3B worker liveness detection. It is an educational portfolio project, not a production-ready or fully fault-tolerant task platform.
 
 ## Current features
 
@@ -23,6 +23,9 @@ The current implementation covers Phase 1, Phase 2, and Phase 3A retries. It is 
 - A separate retry scheduler with atomic retry-ready claiming
 - Deterministic `flaky` and `always_fail` task types for retry testing
 - Final `FAILED` state after retry exhaustion
+- Periodic worker heartbeats backed by PostgreSQL `last_seen`
+- Configurable stale-worker detection in an independent monitor service
+- Explicit `ACTIVE`, `STOPPED`, and `OFFLINE` worker states
 - Docker Compose local deployment
 - Automated Go tests, race detection, and vet verification
 
@@ -57,6 +60,9 @@ Client
 API Server
   |
 PostgreSQL + Redis Queue <--- Retry Scheduler
+       ^
+       |
+Worker Monitor
   |
 +----------------+----------------+----------------+
 |                |                |                |
@@ -95,12 +101,25 @@ delay = min(base_delay * 2^(attempt_count - 1), maximum_delay)
 
 With a two-second base, failures after attempts 1, 2, and 3 wait 2, 4, and 8 seconds. A later successful attempt clears `error_message` and `next_attempt_at`; a terminal failure retains its final error.
 
+## Worker lifecycle
+
+```text
+new worker -> ACTIVE -> STOPPED   graceful SIGTERM or SIGINT
+                     -> OFFLINE   heartbeat timeout detected by monitor
+```
+
+Each worker registers with a new UUID and database-generated `started_at` and `last_seen` timestamps. One heartbeat loop per worker periodically advances `last_seen`, but only while that record remains `ACTIVE`. A process restart creates a new worker identity; it does not reactivate an old `STOPPED` or `OFFLINE` record.
+
+The independent monitor uses database time to atomically update stale records from `ACTIVE` to `OFFLINE`. The status guard makes multiple monitor instances safe and prevents repeated offline logs or changes to `STOPPED` workers. Graceful shutdown stops the heartbeat loop before recording `STOPPED`.
+
+`OFFLINE` is visibility only in this phase. Task recovery, reassignment, and leases are not implemented.
+
 ## Technology stack
 
 - Go 1.23
 - PostgreSQL 17
 - Redis 7
-- Docker and Docker Compose, including API, worker, and retry-scheduler services
+- Docker and Docker Compose, including API, worker, retry-scheduler, and worker-monitor services
 - `pgx` PostgreSQL driver
 - `go-redis` Redis client
 
@@ -223,9 +242,14 @@ Do not commit a real `.env` file. `.env.example` contains safe local-development
 | `RETRY_BASE_DELAY_SECONDS` | `2` | Delay after the first failed attempt |
 | `RETRY_MAX_DELAY_SECONDS` | `60` | Maximum exponential backoff delay |
 | `RETRY_POLL_INTERVAL_SECONDS` | `1` | Retry scheduler polling interval |
+| `WORKER_HEARTBEAT_INTERVAL_SECONDS` | `5` | Worker heartbeat interval |
+| `WORKER_OFFLINE_THRESHOLD_SECONDS` | `15` | Age after which an `ACTIVE` worker is stale |
+| `WORKER_MONITOR_POLL_INTERVAL_SECONDS` | `5` | Worker monitor polling interval |
 | `TASKFLOW_HOST_PORT` | `8080` | Host port published by Compose |
 
 `WORKER_CONCURRENCY` accepts values from 1 to 100. Docker Compose reads it from the invoking environment and resolves to `2` when it is unset.
+
+All heartbeat settings must be positive, and the offline threshold must be at least twice the heartbeat interval to reduce false positives.
 
 PostgreSQL applies the SQL files under `migrations/` only when a new Compose database volume is initialized.
 
@@ -253,24 +277,75 @@ Phase 3A tests additionally cover retry request validation, attempt semantics, d
 
 Docker verification covered a flaky task succeeding on attempt 3, an always-failing task reaching `FAILED` after its initial attempt plus two retries, scheduler re-enqueueing after backoff, and duplicate Redis messages being rejected without incrementing the completed task's attempt count.
 
+Heartbeat and monitor tests cover timestamp advancement, active-only updates, graceful stop, stale detection, protection of recent and stopped records, multiple-monitor safety, and context cancellation.
+
+Docker verification confirmed that healthy `last_seen` timestamps advance, SIGKILL results in `OFFLINE` after the configured threshold, and graceful SIGTERM results in `STOPPED` that the monitor does not overwrite.
+
+## Manual worker-lifecycle verification
+
+Start three workers:
+
+```bash
+docker compose up --build --scale worker=3
+```
+
+Inspect worker state:
+
+```bash
+docker compose exec postgres psql -U taskflow -d taskflow -c \
+  "SELECT id, hostname, status, started_at, last_seen FROM workers ORDER BY created_at;"
+```
+
+Run that query twice more than five seconds apart. Healthy workers remain `ACTIVE` and their `last_seen` values advance.
+
+For graceful shutdown, list containers and stop one with SIGTERM:
+
+```bash
+docker compose ps worker
+docker stop --time 10 <worker-container>
+```
+
+Query the workers table again. The selected worker becomes `STOPPED` and remains `STOPPED` after waiting longer than the offline threshold.
+
+For forced termination, start multiple workers, select another container, and send SIGKILL:
+
+```bash
+docker compose up -d --scale worker=3
+docker compose ps worker
+docker kill --signal KILL <worker-container>
+```
+
+Wait longer than the offline threshold plus one monitor poll, then query the workers table. The killed worker becomes `OFFLINE`; healthy workers remain `ACTIVE`. This does not recover tasks that the killed worker was running.
+
+To verify multiple-monitor safety:
+
+```bash
+docker compose up -d --scale monitor=2
+docker compose exec postgres psql -U taskflow -d taskflow -c \
+  "INSERT INTO workers (id, hostname, status, last_seen) VALUES
+   ('00000000-0000-4000-8000-000000000004', 'stale-test', 'ACTIVE', now() - interval '1 minute');"
+```
+
+After one poll, the synthetic worker is `OFFLINE`. Each monitor uses an atomic `WHERE status = 'ACTIVE'` update, so only one transition returns and logs that worker.
+
 ## Current limitations
 
 The following features are not implemented:
 
-- Periodic worker heartbeat updates
-- Detection of crashed or unavailable workers
 - Recovery or reassignment of abandoned `RUNNING` tasks
+- Task leases
 - Task timeout handling
+- Cancellation of stuck task execution
 - Monitoring dashboard
 - Metrics and performance benchmarking dashboard
 - Production authentication and authorization
 
-Additional Phase 2 limitations:
+Current implementation limitations:
 
 - Redis list consumption does not provide acknowledgement or redelivery after a worker crash.
 - PostgreSQL insertion and Redis enqueue are not transactional; an enqueue failure can leave a `PENDING` task without queued work.
 - The scheduler changes a retry to `PENDING` before enqueueing it. If that Redis push fails, the task can remain `PENDING` without queued work; reconciliation belongs to a later reliability phase.
-- A forcibly terminated worker can remain recorded as `ACTIVE` because heartbeat-based detection is not implemented.
+- Offline detection is threshold-based and does not prove that a process is permanently unavailable.
 - Only `sleep` plus the deterministic development-only `flaky` and `always_fail` task types are supported.
 
 ## Roadmap
@@ -300,8 +375,9 @@ Additional Phase 2 limitations:
 - [x] Add deterministic retry test tasks
 - [x] Add the retry scheduler
 - [x] Mark tasks `FAILED` after retry exhaustion
-- [ ] Add periodic worker heartbeats
-- [ ] Detect unavailable workers
+- [x] Add periodic worker heartbeats
+- [x] Detect stale workers and mark them `OFFLINE`
+- [x] Add the independent worker monitor
 - [ ] Recover abandoned tasks
 - [ ] Add task timeout handling
 

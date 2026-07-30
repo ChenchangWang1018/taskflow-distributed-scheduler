@@ -40,6 +40,9 @@ services:
       RETRY_BASE_DELAY_SECONDS: ${RETRY_BASE_DELAY_SECONDS:-2}
       RETRY_MAX_DELAY_SECONDS: ${RETRY_MAX_DELAY_SECONDS:-60}
       RETRY_POLL_INTERVAL_SECONDS: ${RETRY_POLL_INTERVAL_SECONDS:-1}
+      WORKER_HEARTBEAT_INTERVAL_SECONDS: ${WORKER_HEARTBEAT_INTERVAL_SECONDS:-5}
+      WORKER_OFFLINE_THRESHOLD_SECONDS: ${WORKER_OFFLINE_THRESHOLD_SECONDS:-15}
+      WORKER_MONITOR_POLL_INTERVAL_SECONDS: ${WORKER_MONITOR_POLL_INTERVAL_SECONDS:-5}
     ports:
       - "${TASKFLOW_HOST_PORT:-8080}:8080"
     depends_on:
@@ -77,6 +80,15 @@ services:
       redis:
         condition: service_healthy
       api:
+        condition: service_healthy
+
+  monitor:
+    build:
+      context: .
+      dockerfile: Dockerfile.monitor
+    environment: *taskflow_environment
+    depends_on:
+      postgres:
         condition: service_healthy
 
 volumes:

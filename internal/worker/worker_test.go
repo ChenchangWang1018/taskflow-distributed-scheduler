@@ -21,6 +21,8 @@ type memoryStore struct {
 	stopped        chan string
 	completed      chan string
 	registeredData store.WorkerRecord
+	workers        map[string]store.WorkerRecord
+	heartbeats     chan string
 }
 
 func newMemoryStore(tasks ...task.Task) *memoryStore {
@@ -34,6 +36,8 @@ func newMemoryStore(tasks ...task.Task) *memoryStore {
 		registered: make(chan store.WorkerRecord, 1),
 		stopped:    make(chan string, 1),
 		completed:  make(chan string, len(tasks)),
+		workers:    make(map[string]store.WorkerRecord),
+		heartbeats: make(chan string, 100),
 	}
 }
 
@@ -132,15 +136,55 @@ func (s *memoryStore) Complete(_ context.Context, id string, status task.Status,
 }
 
 func (s *memoryStore) RegisterWorker(_ context.Context, id, hostname string) (store.WorkerRecord, error) {
-	record := store.WorkerRecord{ID: id, Hostname: hostname, Status: store.WorkerActive}
+	now := time.Now()
+	record := store.WorkerRecord{
+		ID: id, Hostname: hostname, Status: store.WorkerActive,
+		StartedAt: now, LastSeen: now, CreatedAt: now,
+	}
 	s.mu.Lock()
 	s.registeredData = record
+	s.workers[id] = record
 	s.mu.Unlock()
 	s.registered <- record
 	return record, nil
 }
 
+func (s *memoryStore) UpdateWorkerHeartbeat(_ context.Context, id string) (bool, error) {
+	s.mu.Lock()
+	record, ok := s.workers[id]
+	if !ok || record.Status != store.WorkerActive {
+		s.mu.Unlock()
+		return false, nil
+	}
+	record.LastSeen = time.Now()
+	s.workers[id] = record
+	s.mu.Unlock()
+	s.heartbeats <- id
+	return true, nil
+}
+
+func (s *memoryStore) MarkStaleWorkersOffline(_ context.Context, threshold time.Duration) ([]store.WorkerRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	workers := make([]store.WorkerRecord, 0)
+	for id, record := range s.workers {
+		if record.Status == store.WorkerActive && now.Sub(record.LastSeen) > threshold {
+			record.Status = store.WorkerOffline
+			s.workers[id] = record
+			workers = append(workers, record)
+		}
+	}
+	return workers, nil
+}
+
 func (s *memoryStore) StopWorker(_ context.Context, id string) error {
+	s.mu.Lock()
+	record := s.workers[id]
+	record.Status = store.WorkerStopped
+	record.LastSeen = time.Now()
+	s.workers[id] = record
+	s.mu.Unlock()
 	s.stopped <- id
 	return nil
 }
@@ -187,6 +231,7 @@ func newTestWorker(tasks store.Store, tasksQueue *channelQueue, id string, concu
 		concurrency,
 		time.Second,
 		time.Minute,
+		time.Hour,
 	)
 }
 
@@ -217,6 +262,62 @@ func TestWorkerRegistrationAndGracefulStop(t *testing.T) {
 		}
 	default:
 		t.Fatal("worker was not marked stopped")
+	}
+}
+
+func TestHeartbeatUpdatesActiveWorkerAndStopsWithContext(t *testing.T) {
+	tasks := newMemoryStore()
+	worker := New(
+		tasks,
+		&channelQueue{ids: make(chan string)},
+		log.New(io.Discard, "", 0),
+		"heartbeat-worker",
+		"worker-heartbeat",
+		"test-host",
+		1,
+		time.Second,
+		time.Minute,
+		10*time.Millisecond,
+	)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- worker.Run(ctx) }()
+	registered := <-tasks.registered
+	select {
+	case <-tasks.heartbeats:
+	case <-time.After(time.Second):
+		t.Fatal("heartbeat was not updated")
+	}
+	tasks.mu.Lock()
+	updated := tasks.workers[registered.ID].LastSeen
+	tasks.mu.Unlock()
+	if !updated.After(registered.LastSeen) {
+		t.Fatal("last_seen did not advance")
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-tasks.heartbeats:
+		t.Fatal("heartbeat continued after Run returned")
+	case <-time.After(30 * time.Millisecond):
+	}
+}
+
+func TestHeartbeatDoesNotReactivateTerminalWorkers(t *testing.T) {
+	for _, status := range []store.WorkerStatus{store.WorkerStopped, store.WorkerOffline} {
+		t.Run(string(status), func(t *testing.T) {
+			tasks := newMemoryStore()
+			tasks.workers["worker"] = store.WorkerRecord{ID: "worker", Status: status}
+			updated, err := tasks.UpdateWorkerHeartbeat(context.Background(), "worker")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if updated || tasks.workers["worker"].Status != status {
+				t.Fatalf("heartbeat changed %s worker", status)
+			}
+		})
 	}
 }
 
