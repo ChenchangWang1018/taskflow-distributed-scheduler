@@ -9,19 +9,20 @@ import (
 )
 
 type Config struct {
-	APIPort             string
-	DatabaseURL         string
-	RedisAddr           string
-	RedisPassword       string
-	RedisDB             int
-	QueueName           string
-	Concurrency         int
-	RetryBaseDelay      time.Duration
-	RetryMaxDelay       time.Duration
-	RetryPollInterval   time.Duration
-	HeartbeatInterval   time.Duration
-	OfflineThreshold    time.Duration
-	MonitorPollInterval time.Duration
+	APIPort              string
+	DatabaseURL          string
+	RedisAddr            string
+	RedisPassword        string
+	RedisDB              int
+	QueueName            string
+	Concurrency          int
+	RetryBaseDelay       time.Duration
+	RetryMaxDelay        time.Duration
+	RetryPollInterval    time.Duration
+	HeartbeatInterval    time.Duration
+	OfflineThreshold     time.Duration
+	MonitorPollInterval  time.Duration
+	RecoveryPollInterval time.Duration
 }
 
 func Load() (Config, error) {
@@ -81,6 +82,11 @@ func Load() (Config, error) {
 	cfg.HeartbeatInterval = heartbeatInterval
 	cfg.OfflineThreshold = offlineThreshold
 	cfg.MonitorPollInterval = monitorPollInterval
+	recoveryPollInterval, err := positiveSeconds("TASK_RECOVERY_POLL_INTERVAL_SECONDS", 5)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.RecoveryPollInterval = recoveryPollInterval
 	return cfg, nil
 }
 

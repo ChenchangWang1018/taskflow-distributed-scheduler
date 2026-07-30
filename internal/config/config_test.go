@@ -11,6 +11,7 @@ func TestHeartbeatDefaults(t *testing.T) {
 	t.Setenv("WORKER_HEARTBEAT_INTERVAL_SECONDS", "")
 	t.Setenv("WORKER_OFFLINE_THRESHOLD_SECONDS", "")
 	t.Setenv("WORKER_MONITOR_POLL_INTERVAL_SECONDS", "")
+	t.Setenv("TASK_RECOVERY_POLL_INTERVAL_SECONDS", "")
 	cfg, err := Load()
 	if err != nil {
 		t.Fatal(err)
@@ -23,6 +24,18 @@ func TestHeartbeatDefaults(t *testing.T) {
 	}
 	if cfg.MonitorPollInterval != 5*time.Second {
 		t.Fatalf("monitor poll interval = %s, want 5s", cfg.MonitorPollInterval)
+	}
+	if cfg.RecoveryPollInterval != 5*time.Second {
+		t.Fatalf("recovery poll interval = %s, want 5s", cfg.RecoveryPollInterval)
+	}
+}
+
+func TestRecoveryPollIntervalValidation(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://example")
+	t.Setenv("TASK_RECOVERY_POLL_INTERVAL_SECONDS", "0")
+	_, err := Load()
+	if err == nil || !strings.Contains(err.Error(), "TASK_RECOVERY_POLL_INTERVAL_SECONDS") {
+		t.Fatalf("Load() error = %v", err)
 	}
 }
 

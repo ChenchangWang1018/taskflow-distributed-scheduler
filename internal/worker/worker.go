@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"sync"
@@ -58,16 +59,22 @@ func (w *Worker) Run(ctx context.Context) (runErr error) {
 		return fmt.Errorf("register worker: %w", err)
 	}
 	w.logger.Printf("%s registered with concurrency %d", w.name, w.limit)
-	heartbeatCtx, stopHeartbeat := context.WithCancel(ctx)
+	runCtx, stopRun := context.WithCancel(ctx)
+	lifecycleLost := make(chan struct{})
 	var heartbeat sync.WaitGroup
 	heartbeat.Add(1)
 	go func() {
 		defer heartbeat.Done()
-		w.runHeartbeat(heartbeatCtx)
+		w.runHeartbeat(runCtx, stopRun, lifecycleLost)
 	}()
 	defer func() {
-		stopHeartbeat()
+		stopRun()
 		heartbeat.Wait()
+		select {
+		case <-lifecycleLost:
+			return
+		default:
+		}
 		stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		if err := w.store.StopWorker(stopCtx, w.id); err != nil {
@@ -86,14 +93,14 @@ func (w *Worker) Run(ctx context.Context) (runErr error) {
 	for {
 		select {
 		case slots <- struct{}{}:
-		case <-ctx.Done():
+		case <-runCtx.Done():
 			tasks.Wait()
 			return nil
 		}
-		id, err := w.queue.Pop(ctx)
+		id, err := w.queue.Pop(runCtx)
 		if err != nil {
 			<-slots
-			if ctx.Err() != nil {
+			if runCtx.Err() != nil {
 				tasks.Wait()
 				return nil
 			}
@@ -103,14 +110,14 @@ func (w *Worker) Run(ctx context.Context) (runErr error) {
 		go func() {
 			defer tasks.Done()
 			defer func() { <-slots }()
-			if err := w.Execute(ctx, id); err != nil {
+			if err := w.Execute(runCtx, id); err != nil {
 				w.logger.Printf("%s task %s processing error: %v", w.name, id, err)
 			}
 		}()
 	}
 }
 
-func (w *Worker) runHeartbeat(ctx context.Context) {
+func (w *Worker) runHeartbeat(ctx context.Context, stopRun context.CancelFunc, lifecycleLost chan<- struct{}) {
 	ticker := time.NewTicker(w.heartbeatInterval)
 	defer ticker.Stop()
 	for {
@@ -126,7 +133,10 @@ func (w *Worker) runHeartbeat(ctx context.Context) {
 				continue
 			}
 			if !updated {
-				w.logger.Printf("%s heartbeat update failed: worker is no longer ACTIVE", w.name)
+				w.logger.Printf("%s is no longer ACTIVE; stopping worker process", w.name)
+				close(lifecycleLost)
+				stopRun()
+				return
 			}
 		}
 	}
@@ -150,8 +160,12 @@ func (w *Worker) Execute(ctx context.Context, id string) error {
 		defer cancel()
 		delay := task.Backoff(value.AttemptCount, w.retryBaseDelay, w.retryMaxDelay)
 		nextAttemptAt := time.Now().UTC().Add(delay)
-		status, updateErr := w.store.Fail(completionCtx, id, message, nextAttemptAt)
+		status, updateErr := w.store.Fail(completionCtx, id, w.id, message, nextAttemptAt)
 		if updateErr != nil {
+			if errors.Is(updateErr, store.ErrStaleCompletion) {
+				w.logger.Printf("stale completion rejected for task %s by worker %s", id, w.id)
+				return nil
+			}
 			return fmt.Errorf("execute: %v; record failure: %w", err, updateErr)
 		}
 		w.logger.Printf("%s task %s failed on attempt %d: %v", w.name, id, value.AttemptCount, err)
@@ -164,7 +178,11 @@ func (w *Worker) Execute(ctx context.Context, id string) error {
 	}
 	completionCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	if err := w.store.Complete(completionCtx, id, task.StatusSucceeded, nil); err != nil {
+	if err := w.store.Complete(completionCtx, id, w.id, task.StatusSucceeded, nil); err != nil {
+		if errors.Is(err, store.ErrStaleCompletion) {
+			w.logger.Printf("stale completion rejected for task %s by worker %s", id, w.id)
+			return nil
+		}
 		return fmt.Errorf("mark succeeded: %w", err)
 	}
 	w.logger.Printf("%s task %s succeeded on attempt %d", w.name, id, value.AttemptCount)

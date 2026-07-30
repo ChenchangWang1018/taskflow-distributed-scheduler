@@ -35,11 +35,21 @@ func (f *fakeStore) Get(_ context.Context, id string) (task.Task, error) {
 func (f *fakeStore) Claim(context.Context, string, string) (task.Task, bool, error) {
 	return task.Task{}, false, nil
 }
-func (f *fakeStore) Complete(context.Context, string, task.Status, *string) error { return nil }
-func (f *fakeStore) Fail(context.Context, string, string, time.Time) (task.Status, error) {
+func (f *fakeStore) Complete(context.Context, string, string, task.Status, *string) error {
+	return nil
+}
+func (f *fakeStore) Fail(context.Context, string, string, string, time.Time) (task.Status, error) {
 	return task.StatusFailed, nil
 }
 func (f *fakeStore) ReadyRetries(context.Context, int) ([]string, error) { return nil, nil }
+func (f *fakeStore) RecoverAbandonedTasks(
+	context.Context,
+	time.Duration,
+	time.Duration,
+	int,
+) ([]store.RecoveredTask, error) {
+	return nil, nil
+}
 func (f *fakeStore) RegisterWorker(context.Context, string, string) (store.WorkerRecord, error) {
 	return store.WorkerRecord{}, nil
 }

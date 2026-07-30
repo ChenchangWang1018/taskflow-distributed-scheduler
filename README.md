@@ -4,7 +4,7 @@
 
 TaskFlow is a distributed asynchronous task execution system built with Go, PostgreSQL, and Redis. It separates task submission from execution, distributes queued work across independent worker processes, and prevents duplicate execution through atomic PostgreSQL task claiming.
 
-The current implementation covers Phase 1, Phase 2, Phase 3A retries, and Phase 3B worker liveness detection. It is an educational portfolio project, not a production-ready or fully fault-tolerant task platform.
+The current implementation covers Phase 1, Phase 2, Phase 3A retries, Phase 3B worker liveness detection, and Phase 3C-1 abandoned-task recovery. It is an educational portfolio project, not a production-ready or fully fault-tolerant task platform.
 
 ## Current features
 
@@ -26,6 +26,9 @@ The current implementation covers Phase 1, Phase 2, Phase 3A retries, and Phase 
 - Periodic worker heartbeats backed by PostgreSQL `last_seen`
 - Configurable stale-worker detection in an independent monitor service
 - Explicit `ACTIVE`, `STOPPED`, and `OFFLINE` worker states
+- Atomic recovery of `RUNNING` tasks owned by `OFFLINE` workers
+- Stale completion protection through worker ownership checks
+- Independent recovery service that integrates with the retry scheduler
 - Docker Compose local deployment
 - Automated Go tests, race detection, and vet verification
 
@@ -63,6 +66,8 @@ PostgreSQL + Redis Queue <--- Retry Scheduler
        ^
        |
 Worker Monitor
+       |
+Task Recovery Service
   |
 +----------------+----------------+----------------+
 |                |                |                |
@@ -87,7 +92,7 @@ WHERE id = $1 AND status = 'PENDING'
 RETURNING ...;
 ```
 
-Only one worker or goroutine can receive a row from this update, so later attempts skip execution. This prevents duplicate execution through atomic claiming, but it is not a strict exactly-once delivery guarantee.
+Only one worker or goroutine can receive a row from this update, and the claiming worker must still be `ACTIVE`, so later or offline-worker attempts skip execution. This prevents duplicate execution through atomic claiming, but it is not a strict exactly-once delivery guarantee.
 
 Each worker reserves a local execution slot before removing another ID from Redis. `WORKER_CONCURRENCY` controls the maximum number of tasks that one worker process can execute simultaneously.
 
@@ -112,14 +117,34 @@ Each worker registers with a new UUID and database-generated `started_at` and `l
 
 The independent monitor uses database time to atomically update stale records from `ACTIVE` to `OFFLINE`. The status guard makes multiple monitor instances safe and prevents repeated offline logs or changes to `STOPPED` workers. Graceful shutdown stops the heartbeat loop before recording `STOPPED`.
 
-`OFFLINE` is visibility only in this phase. Task recovery, reassignment, and leases are not implemented.
+If a heartbeat reaches PostgreSQL but the worker record is no longer `ACTIVE`, the process treats that result as terminal: it logs once, cancels its shared run context, stops consuming queue items, and exits without rewriting the existing `OFFLINE` or `STOPPED` status. Temporary database or network heartbeat errors are logged and retried.
+
+`OFFLINE` is the recovery signal for tasks still owned by that worker. Task leases, general execution timeouts, and active process cancellation are not implemented.
+
+## Abandoned-task recovery
+
+When a monitor marks a worker `OFFLINE`, the independent recovery service atomically selects `RUNNING` tasks still owned by that worker. Recovery does not increment `attempt_count` because the abandoned attempt was already counted when it started.
+
+```text
+OFFLINE owner + RUNNING task
+              |
+              +-> RETRYING -> PENDING -> RUNNING on a healthy worker
+              |
+              +-> FAILED when attempt_count > max_retries
+```
+
+For retryable tasks, recovery applies the same exponential backoff used for execution failures, records an informative error, clears `worker_id`, and leaves delayed enqueueing to the existing retry scheduler. When retries are exhausted, it clears ownership and marks the task `FAILED` with `completed_at`.
+
+Recovery and completion are both guarded in PostgreSQL. Multiple recovery instances use locked, status-checked updates, so only one can recover a particular attempt. Worker success and failure updates require the task to remain `RUNNING` and owned by that worker, preventing a stale worker from overwriting recovered or reassigned state.
+
+The delivery model is at-least-once. Atomic claims and ownership checks prevent ordinary duplicate concurrent execution and stale result writes, but a partitioned old process may continue producing external side effects after its task is recovered. TaskFlow does not claim exactly-once execution.
 
 ## Technology stack
 
 - Go 1.23
 - PostgreSQL 17
 - Redis 7
-- Docker and Docker Compose, including API, worker, retry-scheduler, and worker-monitor services
+- Docker and Docker Compose, including API, worker, retry-scheduler, worker-monitor, and recovery services
 - `pgx` PostgreSQL driver
 - `go-redis` Redis client
 
@@ -245,6 +270,7 @@ Do not commit a real `.env` file. `.env.example` contains safe local-development
 | `WORKER_HEARTBEAT_INTERVAL_SECONDS` | `5` | Worker heartbeat interval |
 | `WORKER_OFFLINE_THRESHOLD_SECONDS` | `15` | Age after which an `ACTIVE` worker is stale |
 | `WORKER_MONITOR_POLL_INTERVAL_SECONDS` | `5` | Worker monitor polling interval |
+| `TASK_RECOVERY_POLL_INTERVAL_SECONDS` | `5` | Abandoned-task recovery polling interval |
 | `TASKFLOW_HOST_PORT` | `8080` | Host port published by Compose |
 
 `WORKER_CONCURRENCY` accepts values from 1 to 100. Docker Compose reads it from the invoking environment and resolves to `2` when it is unset.
@@ -281,6 +307,8 @@ Heartbeat and monitor tests cover timestamp advancement, active-only updates, gr
 
 Docker verification confirmed that healthy `last_seen` timestamps advance, SIGKILL results in `OFFLINE` after the configured threshold, and graceful SIGTERM results in `STOPPED` that the monitor does not overwrite.
 
+Phase 3C-1 verification confirmed that an abandoned attempt remains counted once, recovery moves a retryable task through `RETRYING`, the scheduler re-enqueues it after backoff, a healthy worker claims the next attempt, and the task completes successfully.
+
 ## Manual worker-lifecycle verification
 
 Start three workers:
@@ -315,7 +343,7 @@ docker compose ps worker
 docker kill --signal KILL <worker-container>
 ```
 
-Wait longer than the offline threshold plus one monitor poll, then query the workers table. The killed worker becomes `OFFLINE`; healthy workers remain `ACTIVE`. This does not recover tasks that the killed worker was running.
+Wait longer than the offline threshold plus one monitor poll, then query the workers table. The killed worker becomes `OFFLINE`; healthy workers remain `ACTIVE`. The recovery service then processes any `RUNNING` tasks owned by the killed worker.
 
 To verify multiple-monitor safety:
 
@@ -328,11 +356,66 @@ docker compose exec postgres psql -U taskflow -d taskflow -c \
 
 After one poll, the synthetic worker is `OFFLINE`. Each monitor uses an atomic `WHERE status = 'ACTIVE'` update, so only one transition returns and logs that worker.
 
+To verify stale-process self-termination, select an active worker ID and mark only its database record offline:
+
+```bash
+docker compose exec postgres psql -U taskflow -d taskflow -c \
+  "UPDATE workers SET status = 'OFFLINE' WHERE id = '<worker-id>' AND status = 'ACTIVE';"
+docker compose logs -f worker
+```
+
+Within one heartbeat interval, that worker logs that it is no longer `ACTIVE`, stops consuming tasks, and exits. Its database status remains `OFFLINE`.
+
+## Manual abandoned-task recovery
+
+Use accelerated liveness settings for a short local test:
+
+```bash
+WORKER_HEARTBEAT_INTERVAL_SECONDS=1 \
+WORKER_OFFLINE_THRESHOLD_SECONDS=3 \
+WORKER_MONITOR_POLL_INTERVAL_SECONDS=1 \
+TASK_RECOVERY_POLL_INTERVAL_SECONDS=1 \
+RETRY_BASE_DELAY_SECONDS=1 \
+docker compose up --build --scale worker=2
+```
+
+Submit a recoverable 30-second task:
+
+```bash
+curl -X POST http://localhost:8080/api/tasks \
+  -H 'Content-Type: application/json' \
+  -d '{"type":"sleep","payload":{"duration_seconds":30},"max_retries":1}'
+```
+
+Copy the returned task ID, wait for it to become `RUNNING`, and find its owning container:
+
+```bash
+docker compose exec postgres psql -U taskflow -d taskflow -c \
+  "SELECT task.id, task.status, task.attempt_count, worker.id AS worker_id, worker.hostname
+   FROM tasks AS task
+   JOIN workers AS worker ON worker.id = task.worker_id
+   WHERE task.id = '<task-id>';"
+```
+
+The hostname is the worker container's short ID. Kill it without graceful shutdown:
+
+```bash
+docker kill --signal KILL <worker-hostname>
+```
+
+Inspect the task and service logs:
+
+```bash
+curl http://localhost:8080/api/tasks/<task-id>
+docker compose logs monitor recovery scheduler worker
+```
+
+The expected flow is `RUNNING -> RETRYING -> PENDING -> RUNNING -> SUCCEEDED`, with `attempt_count` changing from 1 to 2 only when the healthy worker claims the retry.
+
 ## Current limitations
 
 The following features are not implemented:
 
-- Recovery or reassignment of abandoned `RUNNING` tasks
 - Task leases
 - Task timeout handling
 - Cancellation of stuck task execution
@@ -346,6 +429,7 @@ Current implementation limitations:
 - PostgreSQL insertion and Redis enqueue are not transactional; an enqueue failure can leave a `PENDING` task without queued work.
 - The scheduler changes a retry to `PENDING` before enqueueing it. If that Redis push fails, the task can remain `PENDING` without queued work; reconciliation belongs to a later reliability phase.
 - Offline detection is threshold-based and does not prove that a process is permanently unavailable.
+- Recovery cannot cancel a stale process that is still executing, so external side effects must be designed for at-least-once execution.
 - Only `sleep` plus the deterministic development-only `flaky` and `always_fail` task types are supported.
 
 ## Roadmap
@@ -378,7 +462,9 @@ Current implementation limitations:
 - [x] Add periodic worker heartbeats
 - [x] Detect stale workers and mark them `OFFLINE`
 - [x] Add the independent worker monitor
-- [ ] Recover abandoned tasks
+- [x] Recover `RUNNING` tasks owned by `OFFLINE` workers
+- [x] Reject stale worker completions after recovery
+- [x] Add an independent, multi-instance-safe recovery service
 - [ ] Add task timeout handling
 
 ### Phase 4 — Monitoring

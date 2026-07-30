@@ -43,6 +43,7 @@ services:
       WORKER_HEARTBEAT_INTERVAL_SECONDS: ${WORKER_HEARTBEAT_INTERVAL_SECONDS:-5}
       WORKER_OFFLINE_THRESHOLD_SECONDS: ${WORKER_OFFLINE_THRESHOLD_SECONDS:-15}
       WORKER_MONITOR_POLL_INTERVAL_SECONDS: ${WORKER_MONITOR_POLL_INTERVAL_SECONDS:-5}
+      TASK_RECOVERY_POLL_INTERVAL_SECONDS: ${TASK_RECOVERY_POLL_INTERVAL_SECONDS:-5}
     ports:
       - "${TASKFLOW_HOST_PORT:-8080}:8080"
     depends_on:
@@ -86,6 +87,15 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.monitor
+    environment: *taskflow_environment
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  recovery:
+    build:
+      context: .
+      dockerfile: Dockerfile.recovery
     environment: *taskflow_environment
     depends_on:
       postgres:
