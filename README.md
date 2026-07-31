@@ -4,7 +4,7 @@
 
 TaskFlow is a distributed asynchronous task execution system built with Go, PostgreSQL, and Redis. It separates task submission from execution, distributes queued work across independent worker processes, and prevents duplicate execution through atomic PostgreSQL task claiming.
 
-The current implementation covers Phase 1 through Phase 3C-2 reliability and Phase 4A–4C operational APIs, including persistent attempt timelines and cooperative task cancellation. It is an educational portfolio project, not a production-ready or fully fault-tolerant task platform. The project provides dashboard data APIs only; the frontend dashboard is not implemented.
+The current implementation covers Phase 1 through Phase 3C-2 reliability, Phase 4A–4C operational APIs, and the Phase 4D-1 frontend foundation. It is an educational portfolio project, not a production-ready or fully fault-tolerant task platform. The frontend currently provides the application shell and a live statistics Overview; the remaining operational views are not implemented yet.
 
 ## Current features
 
@@ -44,6 +44,8 @@ The current implementation covers Phase 1 through Phase 3C-2 reliability and Pha
 - Cancellation-aware attempt history, statistics, retries, and recovery
 - Docker Compose local deployment
 - Automated Go tests, race detection, and vet verification
+- Responsive React dashboard shell and design system
+- Live statistics Overview with three-second polling and backend connection state
 
 TaskFlow currently supports three task types:
 
@@ -208,6 +210,16 @@ Check API health:
 ```bash
 curl http://localhost:8080/health
 ```
+
+Run the frontend in a second terminal:
+
+```bash
+cd frontend
+npm install
+npm run dev
+```
+
+It opens at `http://localhost:5173` and uses `http://localhost:8080` by default. To use another API origin, copy `frontend/.env.example` to `frontend/.env` and set `VITE_API_BASE_URL`. See [frontend/README.md](frontend/README.md) for routes, commands, polling behavior, and the exact Phase 4D-1 scope.
 
 Create a task:
 
@@ -618,7 +630,7 @@ The following features are not implemented:
 
 - Task leases
 - Production authentication and authorization
-- Frontend dashboard
+- Full task, task-detail, and worker dashboard views
 - Real-time WebSocket or SSE updates
 - Historical time-series metrics
 
@@ -684,7 +696,8 @@ Current implementation limitations:
 - [x] Add pending and retrying task cancellation
 - [x] Add cooperative running-attempt cancellation
 - [x] Integrate cancellation with attempt history and stale-result protection
-- [ ] Build the frontend monitoring dashboard
+- [x] Establish the frontend shell, design system, routing, and stats Overview
+- [ ] Build the task, task-detail, and worker dashboard views
 - [ ] Add real-time updates
 - [ ] Add historical metrics and performance benchmarking
 

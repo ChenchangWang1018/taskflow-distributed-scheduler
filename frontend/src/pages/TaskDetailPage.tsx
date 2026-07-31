@@ -1,0 +1,1 @@
+import { Route } from 'lucide-react'; import { PlaceholderPage } from './PlaceholderPage'; export function TaskDetailPage() { return <PlaceholderPage title="Task timeline is next" description="Attempt history, timeout, recovery, and cancellation data are ready for a detailed execution timeline." icon={Route} /> }

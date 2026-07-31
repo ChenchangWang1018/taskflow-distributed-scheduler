@@ -1,0 +1,2 @@
+import { Inbox } from 'lucide-react'
+export function EmptyState() { return <div className="rounded-xl border border-dashed border-[var(--border)] p-8 text-center"><Inbox className="mx-auto mb-3 size-6 text-[var(--accent)]" aria-hidden /><h3 className="font-medium">Ready for work</h3><p className="mt-1 text-sm text-[var(--text-muted)]">Submit a task through the API to bring this workspace to life.</p></div> }

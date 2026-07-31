@@ -1,0 +1,4 @@
+import type { LucideIcon } from 'lucide-react'
+import { Construction } from 'lucide-react'
+import { Card } from '../components/ui/Card'
+export function PlaceholderPage({ title, description, icon: Icon = Construction }: { title: string; description: string; icon?: LucideIcon }) { return <Card className="min-h-80 grid place-items-center"><div className="max-w-md text-center"><span className="mx-auto grid size-12 place-items-center rounded-xl bg-[var(--accent-soft)] text-[var(--accent)]"><Icon className="size-6" aria-hidden /></span><h2 className="mt-5 text-xl font-semibold">{title}</h2><p className="mt-2 text-sm leading-6 text-[var(--text-muted)]">{description}</p><span className="mt-5 inline-flex rounded-full border border-[var(--border)] px-3 py-1 text-xs text-[var(--text-muted)]">Phase 4D · Under construction</span></div></Card> }

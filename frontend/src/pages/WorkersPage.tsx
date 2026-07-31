@@ -1,0 +1,1 @@
+import { Server } from 'lucide-react'; import { PlaceholderPage } from './PlaceholderPage'; export function WorkersPage() { return <PlaceholderPage title="Worker fleet view is next" description="Worker registration and running-task counts are available; this view will soon turn them into an operational fleet console." icon={Server} /> }

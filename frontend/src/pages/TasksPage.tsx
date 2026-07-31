@@ -1,0 +1,1 @@
+import { ListChecks } from 'lucide-react'; import { PlaceholderPage } from './PlaceholderPage'; export function TasksPage() { return <PlaceholderPage title="Task explorer is next" description="Filtering, pagination, and status APIs are ready. The interactive task table arrives in the next dashboard phase." icon={ListChecks} /> }
