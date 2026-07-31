@@ -10,4 +10,57 @@ export interface SystemStatsResponse {
   generated_at: string
 }
 
+export interface Task {
+  id: string
+  type: string
+  payload: unknown
+  status: TaskStatus
+  error_message: string | null
+  created_at: string
+  updated_at: string
+  started_at: string | null
+  completed_at: string | null
+  attempt_count: number
+  max_retries: number
+  next_attempt_at: string | null
+  worker_id: string | null
+  timeout_seconds: number
+  cancellation_requested_at: string | null
+}
+
+export interface Worker {
+  id: string
+  hostname: string
+  status: WorkerStatus
+  started_at: string
+  last_seen: string
+  created_at: string
+  running_task_count: number
+}
+
+export interface Pagination {
+  limit: number
+  offset: number
+  total: number
+}
+
+export interface ListFilters {
+  status: string | null
+  type?: string | null
+  sort: string
+  order: string
+}
+
+export interface TaskListResponse {
+  items: Task[]
+  pagination: Pagination
+  filters: ListFilters
+}
+
+export interface WorkerListResponse {
+  items: Worker[]
+  pagination: Pagination
+  filters: ListFilters
+}
+
 export interface StructuredError { error?: { code?: string; message?: string; details?: Record<string, string> } }

@@ -1,24 +1,93 @@
-import { Activity, CheckCircle2, CircleDot, Clock3, Layers3, Server, ShieldCheck, TriangleAlert, XCircle } from 'lucide-react'
+import { Activity, Layers3, RefreshCw, Server, ShieldCheck } from 'lucide-react'
 import { motion, useReducedMotion } from 'framer-motion'
+import { useMemo } from 'react'
+
+import { useRecentTasks } from '../api/tasks'
 import { useSystemStats } from '../api/stats'
-import { Badge } from '../components/ui/Badge'
-import { Card } from '../components/ui/Card'
-import { EmptyState } from '../components/ui/EmptyState'
+import { useWorkersSummary } from '../api/workers'
+import { OperationalNotice } from '../components/overview/OperationalNotice'
+import { OverviewSkeleton } from '../components/overview/OverviewSkeleton'
+import { RecentOutcomes } from '../components/overview/RecentOutcomes'
+import { RecentTasks } from '../components/overview/RecentTasks'
+import { TaskLifecycleChart } from '../components/overview/TaskLifecycleChart'
+import { WorkerFleetSummary } from '../components/overview/WorkerFleetSummary'
 import { ErrorState } from '../components/ui/ErrorState'
-import { Skeleton } from '../components/ui/Skeleton'
 import { StatCard } from '../components/ui/StatCard'
-import { calculateSuccessRate, formatTimestamp } from '../lib/format'
-import type { TaskStatus, WorkerStatus } from '../types/api'
+import { calculateSuccessRate, formatDateTime } from '../lib/format'
+import { getOperationalNotice } from '../lib/health'
 
 export function OverviewPage() {
-  const query = useSystemStats(); const reduced = useReducedMotion(); const data = query.data
-  if (query.isError && !data) return <ErrorState error={query.error} retry={() => void query.refetch()} />
-  const successRate = data ? calculateSuccessRate(data.tasks.succeeded, data.tasks.failed, data.tasks.cancelled) : 0
-  const tasks: [TaskStatus, number][] = data ? [['PENDING', data.tasks.pending], ['RUNNING', data.tasks.running], ['RETRYING', data.tasks.retrying], ['SUCCEEDED', data.tasks.succeeded], ['FAILED', data.tasks.failed], ['CANCELLED', data.tasks.cancelled]] : []
-  const workers: [WorkerStatus, number][] = data ? [['ACTIVE', data.workers.active], ['STOPPED', data.workers.stopped], ['OFFLINE', data.workers.offline]] : []
-  return <motion.div initial={reduced ? false : { opacity: 0 }} animate={{ opacity: 1 }} className="space-y-6"><section className="flex flex-col justify-between gap-3 sm:flex-row sm:items-end"><div><p className="mb-2 text-xs font-semibold uppercase tracking-[.18em] text-[var(--accent)]">System pulse</p><h2 className="text-2xl font-semibold tracking-tight sm:text-3xl">Distributed operations, at a glance.</h2><p className="mt-2 max-w-2xl text-sm text-[var(--text-muted)]">Live task throughput, worker health, and terminal outcomes from PostgreSQL.</p></div><p className="text-xs text-[var(--text-muted)]">Updated {formatTimestamp(data?.generated_at)}</p></section><section aria-label="Primary statistics" className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4"><StatCard title="Total tasks" value={data?.tasks.total ?? 0} description="All persisted tasks" icon={Layers3} loading={query.isLoading} /><StatCard title="Running" value={data?.tasks.running ?? 0} description="Currently executing" icon={Activity} loading={query.isLoading} active={Boolean(data?.tasks.running)} /><StatCard title="Success rate" value={`${successRate}%`} description="Succeeded ÷ terminal outcomes" icon={ShieldCheck} loading={query.isLoading} /><StatCard title="Active workers" value={data?.workers.active ?? 0} description={`${data?.workers.total ?? 0} registered workers`} icon={Server} loading={query.isLoading} active={Boolean(data?.workers.active)} /></section>{query.isLoading ? <OverviewSkeleton /> : data && <><div className="grid gap-6 xl:grid-cols-[1.45fr_1fr]"><Card><SectionTitle icon={CircleDot} title="Task states" subtitle="Current lifecycle distribution" /><div className="mt-5 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">{tasks.map(([status, count]) => <StatusRow key={status} status={status} count={count} />)}</div></Card><Card><SectionTitle icon={Server} title="Worker fleet" subtitle="Current registration state" /><div className="mt-5 space-y-3">{workers.map(([status, count]) => <StatusRow key={status} status={status} count={count} />)}</div></Card></div><Card><SectionTitle icon={Clock3} title="Last 24 hours" subtitle="Recent terminal outcomes" /><div className="mt-5 grid gap-4 sm:grid-cols-2"><Recent icon={CheckCircle2} label="Succeeded" value={data.recent.succeeded_last_24h} tone="text-emerald-300" /><Recent icon={XCircle} label="Failed" value={data.recent.failed_last_24h} tone="text-red-300" /></div></Card>{data.tasks.total === 0 && data.workers.total === 0 && <EmptyState />}</>}</motion.div>
+  const statsQuery = useSystemStats()
+  const tasksQuery = useRecentTasks()
+  const workersQuery = useWorkersSummary()
+  const reduced = useReducedMotion()
+
+  const initialLoading = !statsQuery.data && (statsQuery.isPending || tasksQuery.isPending || workersQuery.isPending)
+  const unavailable = (!statsQuery.data && statsQuery.isError) || (!tasksQuery.data && tasksQuery.isError) || (!workersQuery.data && workersQuery.isError)
+  const fetching = statsQuery.isFetching || tasksQuery.isFetching || workersQuery.isFetching
+  const stale = statsQuery.isError || tasksQuery.isError || workersQuery.isError
+  const stats = statsQuery.data
+  const recentTasks = tasksQuery.data?.items ?? []
+  const workers = useMemo(() => workersQuery.data?.items ?? [], [workersQuery.data?.items])
+  const workerNames = useMemo(() => new Map(workers.map((worker) => [worker.id, worker.hostname])), [workers])
+
+  const retry = () => {
+    void Promise.all([statsQuery.refetch(), tasksQuery.refetch(), workersQuery.refetch()])
+  }
+
+  if (unavailable) {
+    return <ErrorState error={statsQuery.error ?? tasksQuery.error ?? workersQuery.error ?? new Error('API unavailable')} retry={retry} />
+  }
+
+  if (initialLoading || !stats) {
+    return <OverviewSkeleton />
+  }
+
+  const successRate = calculateSuccessRate(stats.tasks.succeeded, stats.tasks.failed, stats.tasks.cancelled)
+  const health = getOperationalNotice(stats)
+
+  return (
+    <motion.div initial={reduced ? false : { opacity: 0 }} animate={{ opacity: 1 }} className="space-y-6">
+      <section className="flex flex-col justify-between gap-4 lg:flex-row lg:items-end">
+        <div>
+          <div className="mb-2 flex flex-wrap items-center gap-3">
+            <p className="text-xs font-semibold uppercase tracking-[.18em] text-[var(--accent)]">System pulse</p>
+            <span className="flex items-center gap-1.5 text-xs text-[var(--text-muted)]" aria-live="polite">
+              <RefreshCw className={`size-3 ${fetching ? 'animate-spin motion-reduce:animate-none' : ''}`} aria-hidden />
+              {stale ? 'Showing stale data' : fetching ? 'Refreshing live data' : 'Live polling active'}
+            </span>
+          </div>
+          <h2 className="text-2xl font-semibold tracking-tight sm:text-3xl">Distributed operations, at a glance.</h2>
+          <p className="mt-2 max-w-2xl text-sm text-[var(--text-muted)]">Current task load, lifecycle state, and worker capacity from TaskFlow’s source of truth.</p>
+        </div>
+        <div className="lg:text-right">
+          <p className="text-sm font-medium">{health.title}</p>
+          <p className="mt-1 text-xs text-[var(--text-muted)]" title={formatDateTime(stats.generated_at)}>Generated {formatDateTime(stats.generated_at)}</p>
+        </div>
+      </section>
+
+      {stale && (
+        <div role="status" className="rounded-lg border border-amber-400/20 bg-amber-400/[.06] px-4 py-3 text-xs text-amber-100">
+          Some requests failed. Existing values are retained and clearly marked stale while automatic polling reconnects.
+        </div>
+      )}
+
+      <OperationalNotice stats={stats} />
+
+      <section aria-label="Primary statistics" className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+        <StatCard title="Total tasks" value={stats.tasks.total} description={`${stats.tasks.pending} pending · ${stats.tasks.retrying} retrying`} icon={Layers3} />
+        <StatCard title="Running" value={stats.tasks.running} description={`${recentTasks.filter((task) => task.status === 'RUNNING').length} among recent tasks`} icon={Activity} active={stats.tasks.running > 0} />
+        <StatCard title="Success rate" value={`${successRate}%`} description="Succeeded ÷ terminal outcomes" icon={ShieldCheck} />
+        <StatCard title="Active workers" value={stats.workers.active} description={`${stats.workers.total} registered · ${workers.reduce((sum, worker) => sum + worker.running_task_count, 0)} tasks running`} icon={Server} active={stats.workers.active > 0} />
+      </section>
+
+      <div className="grid min-w-0 gap-6 xl:grid-cols-[1.35fr_.85fr]">
+        <TaskLifecycleChart tasks={stats.tasks} />
+        <WorkerFleetSummary workers={workers} stats={stats.workers} />
+      </div>
+
+      <RecentTasks tasks={recentTasks} workerNames={workerNames} />
+      <RecentOutcomes recent={stats.recent} />
+    </motion.div>
+  )
 }
-function SectionTitle({ icon: Icon, title, subtitle }: { icon: typeof Activity; title: string; subtitle: string }) { return <div className="flex items-start gap-3"><span className="rounded-lg bg-[var(--accent-soft)] p-2 text-[var(--accent)]"><Icon className="size-4" aria-hidden /></span><div><h3 className="font-medium">{title}</h3><p className="text-xs text-[var(--text-muted)]">{subtitle}</p></div></div> }
-function StatusRow({ status, count }: { status: TaskStatus | WorkerStatus; count: number }) { return <div className="flex items-center justify-between rounded-lg border border-[var(--border)] bg-white/[.018] px-3 py-3"><Badge status={status} /><span className="font-mono text-sm font-semibold tabular-nums">{count}</span></div> }
-function Recent({ icon: Icon, label, value, tone }: { icon: typeof TriangleAlert; label: string; value: number; tone: string }) { return <div className="flex items-center gap-3 rounded-lg border border-[var(--border)] bg-white/[.018] p-4"><Icon className={`size-5 ${tone}`} aria-hidden /><div><p className="text-2xl font-semibold">{value}</p><p className="text-xs text-[var(--text-muted)]">{label}</p></div></div> }
-function OverviewSkeleton() { return <div className="grid gap-6 xl:grid-cols-2" aria-label="Loading overview"><Skeleton className="h-64" /><Skeleton className="h-64" /></div> }

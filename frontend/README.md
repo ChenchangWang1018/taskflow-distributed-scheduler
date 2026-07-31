@@ -1,6 +1,6 @@
 # TaskFlow dashboard
 
-Phase 4D-1 establishes the TaskFlow frontend shell and design system. It includes a responsive navigation layout, typed API access, routing, backend connection state, and a live statistics Overview. Tasks, task detail, and workers are intentionally polished placeholders for later phases.
+Phase 4D-2 deepens the TaskFlow Overview while preserving the responsive shell and design system established in Phase 4D-1. It includes typed API access, routing, backend connection state, and a live operations Overview powered by system statistics, recent tasks, and worker data. Tasks, task detail, and workers remain intentionally polished placeholders for later phases.
 
 ## Development
 
@@ -28,7 +28,7 @@ Available routes:
 - `/workers` — placeholder
 - any other path — not-found page
 
-The Overview requests `GET /api/stats` every three seconds. Initial loading, background refresh, safe API errors, retry, empty data, and connection recovery are represented separately.
+The Overview requests `GET /api/stats` and recent tasks every three seconds, and the latest 100 workers every five seconds. Prior values remain visible during background refresh. If a refresh fails, retained data is explicitly marked stale while polling attempts to reconnect.
 
 ## Commands
 
@@ -44,6 +44,6 @@ The stack is React, TypeScript, Vite, Tailwind CSS, React Router, TanStack Query
 
 ## Current scope
 
-Implemented: application shell, semantic design tokens, responsive navigation, routing, stats-powered Overview, backend connection state, restrained motion, loading/error/empty states, and reduced-motion support.
+Implemented: application shell, semantic design tokens, responsive navigation, routing, enhanced Overview, task lifecycle visualization, compact worker fleet summary, recent task activity, 24-hour outcomes, deterministic operational notices, backend connection and refresh state, restrained motion, loading/error/empty states, and reduced-motion support.
 
 Not implemented: the full task list, task detail and attempt timeline, cancellation controls, the full worker page, WebSocket/SSE, or authentication.

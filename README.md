@@ -4,7 +4,7 @@
 
 TaskFlow is a distributed asynchronous task execution system built with Go, PostgreSQL, and Redis. It separates task submission from execution, distributes queued work across independent worker processes, and prevents duplicate execution through atomic PostgreSQL task claiming.
 
-The current implementation covers Phase 1 through Phase 3C-2 reliability, Phase 4A–4C operational APIs, and the Phase 4D-1 frontend foundation. It is an educational portfolio project, not a production-ready or fully fault-tolerant task platform. The frontend currently provides the application shell and a live statistics Overview; the remaining operational views are not implemented yet.
+The current implementation covers Phase 1 through Phase 3C-2 reliability, Phase 4A–4C operational APIs, and the Phase 4D-2 enhanced Overview. It is an educational portfolio project, not a production-ready or fully fault-tolerant task platform. The frontend currently provides the application shell and a live operations Overview; the remaining operational views are not implemented yet.
 
 ## Current features
 
@@ -46,6 +46,7 @@ The current implementation covers Phase 1 through Phase 3C-2 reliability, Phase 
 - Automated Go tests, race detection, and vet verification
 - Responsive React dashboard shell and design system
 - Live statistics Overview with three-second polling and backend connection state
+- Task lifecycle distribution, compact worker fleet health, recent task activity, and operational notices
 
 TaskFlow currently supports three task types:
 
@@ -219,7 +220,7 @@ npm install
 npm run dev
 ```
 
-It opens at `http://localhost:5173` and uses `http://localhost:8080` by default. To use another API origin, copy `frontend/.env.example` to `frontend/.env` and set `VITE_API_BASE_URL`. See [frontend/README.md](frontend/README.md) for routes, commands, polling behavior, and the exact Phase 4D-1 scope.
+It opens at `http://localhost:5173` and uses `http://localhost:8080` by default. To use another API origin, copy `frontend/.env.example` to `frontend/.env` and set `VITE_API_BASE_URL`. See [frontend/README.md](frontend/README.md) for routes, commands, polling behavior, and the exact Phase 4D-2 scope.
 
 Create a task:
 
@@ -697,6 +698,7 @@ Current implementation limitations:
 - [x] Add cooperative running-attempt cancellation
 - [x] Integrate cancellation with attempt history and stale-result protection
 - [x] Establish the frontend shell, design system, routing, and stats Overview
+- [x] Enhance Overview with lifecycle, worker fleet, recent activity, and operational health
 - [ ] Build the task, task-detail, and worker dashboard views
 - [ ] Add real-time updates
 - [ ] Add historical metrics and performance benchmarking
