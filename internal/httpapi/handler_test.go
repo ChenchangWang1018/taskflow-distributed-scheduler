@@ -18,11 +18,12 @@ import (
 )
 
 type fakeStore struct {
-	created task.Task
-	tasks   []task.Task
-	workers []store.WorkerRecord
-	stats   store.SystemStats
-	err     error
+	created  task.Task
+	tasks    []task.Task
+	workers  []store.WorkerRecord
+	stats    store.SystemStats
+	err      error
+	attempts map[string][]task.Attempt
 }
 
 func (f *fakeStore) Create(_ context.Context, value task.Task) (task.Task, error) {
@@ -88,6 +89,12 @@ func (f *fakeStore) GetWorker(_ context.Context, id string) (store.WorkerRecord,
 func (f *fakeStore) Stats(context.Context) (store.SystemStats, error) {
 	return f.stats, f.err
 }
+func (f *fakeStore) ListTaskAttempts(_ context.Context, taskID string) ([]task.Attempt, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	return append([]task.Attempt(nil), f.attempts[taskID]...), nil
+}
 func (f *fakeStore) Get(_ context.Context, id string) (task.Task, error) {
 	for _, value := range f.tasks {
 		if value.ID == id {
@@ -103,6 +110,11 @@ func (f *fakeStore) Complete(context.Context, string, string, task.Status, *stri
 	return nil
 }
 func (f *fakeStore) Fail(context.Context, string, string, string, time.Time) (task.Status, error) {
+	return task.StatusFailed, nil
+}
+func (f *fakeStore) FailAttempt(
+	context.Context, string, string, string, time.Time, task.AttemptStatus,
+) (task.Status, error) {
 	return task.StatusFailed, nil
 }
 func (f *fakeStore) ReadyRetries(context.Context, int) ([]string, error) { return nil, nil }
@@ -441,5 +453,82 @@ func TestCORS(t *testing.T) {
 	if preflight.Code != http.StatusNoContent ||
 		preflight.Header().Get("Access-Control-Allow-Credentials") != "" {
 		t.Fatalf("unsafe or failed preflight: %#v", preflight.Result().Header)
+	}
+}
+
+func TestTaskAttemptsEndpoint(t *testing.T) {
+	id := "00000000-0000-4000-8000-000000000010"
+	workerID := "00000000-0000-4000-8000-000000000020"
+	hostname := "worker-one"
+	errorMessage := "simulated failure"
+	now := time.Now().UTC()
+	completed := now.Add(time.Second)
+	duration := int64(1000)
+	attempts := []task.Attempt{
+		{ID: "attempt-1", TaskID: id, AttemptNumber: 1, WorkerID: &workerID,
+			WorkerHostname: &hostname, Status: task.AttemptFailed, StartedAt: now,
+			CompletedAt: &completed, DurationMS: &duration, ErrorMessage: &errorMessage},
+		{ID: "attempt-2", TaskID: id, AttemptNumber: 2, WorkerID: &workerID,
+			WorkerHostname: &hostname, Status: task.AttemptSucceeded, StartedAt: completed,
+			CompletedAt: &completed, DurationMS: &duration},
+	}
+	tasks := &fakeStore{
+		tasks:    []task.Task{{ID: id, Status: task.StatusSucceeded, AttemptCount: 2}},
+		attempts: map[string][]task.Attempt{id: attempts},
+	}
+	handler := NewHandler(tasks, &fakeQueue{}, log.New(io.Discard, "", 0))
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/tasks/"+id+"/attempts", nil))
+	if response.Code != http.StatusOK {
+		t.Fatalf("status = %d; body=%s", response.Code, response.Body.String())
+	}
+	var body taskAttemptsResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if len(body.Items) != 2 || body.Items[0].AttemptNumber != 1 || body.Items[1].AttemptNumber != 2 {
+		t.Fatalf("attempt order = %#v", body.Items)
+	}
+	if body.Items[0].WorkerHostname == nil || *body.Items[0].WorkerHostname != hostname ||
+		body.Items[0].DurationMS == nil || *body.Items[0].DurationMS < 0 {
+		t.Fatalf("attempt fields = %#v", body.Items[0])
+	}
+	if body.Task.ID != id || body.Task.Status != task.StatusSucceeded || body.Task.AttemptCount != 2 {
+		t.Fatalf("task summary = %#v", body.Task)
+	}
+}
+
+func TestTaskAttemptsEndpointErrorsAndEmptyHistory(t *testing.T) {
+	id := "00000000-0000-4000-8000-000000000011"
+	handler := NewHandler(&fakeStore{tasks: []task.Task{{ID: id, Status: task.StatusPending}}},
+		&fakeQueue{}, log.New(io.Discard, "", 0))
+	tests := []struct {
+		path string
+		code int
+	}{
+		{"/api/tasks/not-a-uuid/attempts", http.StatusBadRequest},
+		{"/api/tasks/00000000-0000-4000-8000-000000000099/attempts", http.StatusNotFound},
+		{"/api/tasks/" + id + "/attempts", http.StatusOK},
+	}
+	for _, test := range tests {
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, test.path, nil))
+		if response.Code != test.code {
+			t.Fatalf("%s status = %d, want %d; body=%s", test.path, response.Code, test.code, response.Body.String())
+		}
+		if test.code == http.StatusOK {
+			var body taskAttemptsResponse
+			if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+				t.Fatal(err)
+			}
+			if body.Items == nil || len(body.Items) != 0 {
+				t.Fatalf("empty attempts = %#v", body.Items)
+			}
+		} else {
+			var body map[string]map[string]any
+			if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil || body["error"]["code"] == "" {
+				t.Fatalf("structured error = %s, %v", response.Body.String(), err)
+			}
+		}
 	}
 }

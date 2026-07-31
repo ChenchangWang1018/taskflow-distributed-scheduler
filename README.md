@@ -4,7 +4,7 @@
 
 TaskFlow is a distributed asynchronous task execution system built with Go, PostgreSQL, and Redis. It separates task submission from execution, distributes queued work across independent worker processes, and prevents duplicate execution through atomic PostgreSQL task claiming.
 
-The current implementation covers Phase 1 through Phase 3C-2 reliability and Phase 4A dashboard-ready operational APIs. It is an educational portfolio project, not a production-ready or fully fault-tolerant task platform. Phase 4A provides data APIs only; the frontend dashboard is not implemented.
+The current implementation covers Phase 1 through Phase 3C-2 reliability, Phase 4A dashboard-ready operational APIs, and Phase 4B persistent execution-attempt timelines. It is an educational portfolio project, not a production-ready or fully fault-tolerant task platform. The project provides dashboard data APIs only; the frontend dashboard is not implemented.
 
 ## Current features
 
@@ -36,6 +36,9 @@ The current implementation covers Phase 1 through Phase 3C-2 reliability and Pha
 - Worker list and detail APIs with current running-task counts
 - Current task, worker, and recent 24-hour summary statistics
 - Configurable origin allowlist for future frontend clients
+- Immutable per-claim execution-attempt history
+- Distinct `SUCCEEDED`, `FAILED`, `TIMED_OUT`, and `ABANDONED` attempt outcomes
+- Task execution timeline API with worker identity and duration
 - Docker Compose local deployment
 - Automated Go tests, race detection, and vet verification
 
@@ -265,6 +268,7 @@ docker compose down
 | `POST` | `/api/tasks` | Validate, persist, and enqueue a task |
 | `GET` | `/api/tasks` | List tasks by newest creation time |
 | `GET` | `/api/tasks/{id}` | Retrieve one task by UUID |
+| `GET` | `/api/tasks/{id}/attempts` | Retrieve the task's execution-attempt timeline |
 | `GET` | `/api/workers` | List and inspect worker lifecycle state |
 | `GET` | `/api/workers/{id}` | Retrieve a worker and its running-task count |
 | `GET` | `/api/stats` | Return current dashboard summary counts |
@@ -312,6 +316,57 @@ New Phase 4A endpoint errors use a stable shape:
 
 Existing task creation and task-detail errors retain their original response shape for compatibility. Unexpected database details are logged server-side and are not returned to clients.
 
+### Task attempt history
+
+Every successful atomic task claim creates exactly one `RUNNING` row in `task_attempts`. Its `attempt_number` is the task's newly incremented `attempt_count`; creation, retry scheduling, re-enqueueing, and rejected claims do not create attempts.
+
+Attempt outcomes describe execution rather than scheduling:
+
+| Attempt status | Meaning |
+| --- | --- |
+| `RUNNING` | A worker currently owns the attempt |
+| `SUCCEEDED` | Execution completed successfully |
+| `FAILED` | Execution returned an ordinary error, whether or not the task will retry |
+| `TIMED_OUT` | The per-attempt deadline expired |
+| `ABANDONED` | Recovery closed the attempt because its owning worker became `OFFLINE` |
+
+The current graceful-shutdown path cancels in-flight execution contexts and records such cancellation as the ordinary `FAILED` outcome when the worker still owns the task; it is not classified as `TIMED_OUT`.
+
+Task-level `RETRYING` is intentionally not an attempt status. For example, a flaky task can have attempt 1 `FAILED`, task state `RETRYING`, and then attempt 2 `SUCCEEDED`. A timeout-exhausted task can have two `TIMED_OUT` attempts and final task state `FAILED`.
+
+```bash
+curl http://localhost:8080/api/tasks/<task-id>/attempts
+```
+
+```json
+{
+  "items": [
+    {
+      "id": "...",
+      "task_id": "...",
+      "attempt_number": 1,
+      "worker_id": "...",
+      "worker_hostname": "worker-host",
+      "timeout_seconds": 5,
+      "status": "FAILED",
+      "started_at": "2026-07-31T09:00:00Z",
+      "completed_at": "2026-07-31T09:00:01Z",
+      "duration_ms": 1000,
+      "error_message": "simulated failure",
+      "created_at": "2026-07-31T09:00:00Z",
+      "updated_at": "2026-07-31T09:00:01Z"
+    }
+  ],
+  "task": {"id": "...", "status": "RETRYING", "attempt_count": 1}
+}
+```
+
+Attempts are ordered by `attempt_number` ascending. Terminal attempts have a non-negative `duration_ms` derived from database timestamps; a running attempt has `completed_at`, `duration_ms`, and `error_message` as `null`. Malformed IDs return structured HTTP 400 errors, missing tasks return structured HTTP 404 errors, and an existing unclaimed task returns HTTP 200 with `items: []`.
+
+Claim plus attempt creation is one PostgreSQL statement. Success, failure, and timeout close the matching `RUNNING` attempt before the ownership-guarded task transition can occur. Abandoned recovery closes the current attempt inside its existing locked recovery statement. The unique `(task_id, attempt_number)` constraint prevents duplicate history numbers.
+
+Attempt history begins when migration `006_create_task_attempts.sql` is applied. Existing tasks are not backfilled because their historical worker ownership and timestamps cannot be reconstructed truthfully.
+
 ## Configuration
 
 Do not commit a real `.env` file. `.env.example` contains safe local-development values.
@@ -345,6 +400,8 @@ All heartbeat settings must be positive, and the offline threshold must be at le
 CORS origins must be explicit HTTP or HTTPS origins without paths, queries, or fragments. Matching requests receive `Access-Control-Allow-Origin`; unconfigured origins receive no CORS permission. Preflight supports `GET`, `POST`, and `OPTIONS` with the `Content-Type` header. Credentials and wildcard origins are not enabled.
 
 Phase 4A uses the existing `tasks_created_at_idx`, task retry index, and worker status indexes. No new index migration was added: the flexible sort choices and current portfolio-scale workload do not justify several speculative composite indexes. Filtering, sorting, pagination, counts, worker running-task aggregation, and statistics all execute in PostgreSQL rather than loading complete tables into Go.
+
+Phase 4B adds a unique `(task_id, attempt_number)` index through its constraint, plus `(worker_id, started_at DESC)` for future worker-oriented history and `(status, started_at DESC)` for operational outcome queries. No redundant standalone task-attempt index is added because the unique constraint already supports ordered per-task timelines.
 
 PostgreSQL applies the SQL files under `migrations/` only when a new Compose database volume is initialized.
 
@@ -537,7 +594,6 @@ The following features are not implemented:
 - User-triggered task cancellation
 - Production authentication and authorization
 - Frontend dashboard
-- Task attempt history
 - Real-time WebSocket or SSE updates
 - Historical time-series metrics
 
@@ -597,6 +653,9 @@ Current implementation limitations:
 - [x] Add worker list and detail visibility
 - [x] Add current system summary statistics
 - [x] Add configurable CORS for frontend development
+- [x] Persist one history record per successful task claim
+- [x] Record success, failure, timeout, and abandoned attempt outcomes
+- [x] Add the task execution timeline API
 - [ ] Build the frontend monitoring dashboard
 - [ ] Add real-time updates
 - [ ] Add historical metrics and performance benchmarking

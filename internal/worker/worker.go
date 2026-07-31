@@ -184,7 +184,13 @@ func (w *Worker) Execute(ctx context.Context, id string) error {
 		defer cancel()
 		delay := task.Backoff(value.AttemptCount, w.retryBaseDelay, w.retryMaxDelay)
 		nextAttemptAt := time.Now().UTC().Add(delay)
-		status, updateErr := w.store.Fail(completionCtx, id, w.id, message, nextAttemptAt)
+		attemptStatus := task.AttemptFailed
+		if timedOut {
+			attemptStatus = task.AttemptTimedOut
+		}
+		status, updateErr := w.store.FailAttempt(
+			completionCtx, id, w.id, message, nextAttemptAt, attemptStatus,
+		)
 		if updateErr != nil {
 			if errors.Is(updateErr, store.ErrStaleCompletion) {
 				w.logger.Printf("stale completion rejected for task %s by worker %s", id, w.id)

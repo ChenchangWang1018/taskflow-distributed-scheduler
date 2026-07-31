@@ -64,10 +64,51 @@ func newHandler(
 	mux.HandleFunc("POST /api/tasks", h.createTask)
 	mux.HandleFunc("GET /api/tasks", h.listTasks)
 	mux.HandleFunc("GET /api/tasks/{id}", h.getTask)
+	mux.HandleFunc("GET /api/tasks/{id}/attempts", h.listTaskAttempts)
 	mux.HandleFunc("GET /api/workers", h.listWorkers)
 	mux.HandleFunc("GET /api/workers/{id}", h.getWorker)
 	mux.HandleFunc("GET /api/stats", h.stats)
 	return corsMiddleware(origins, recoverMiddleware(logger, mux))
+}
+
+type taskAttemptsResponse struct {
+	Items []task.Attempt      `json:"items"`
+	Task  taskAttemptsSummary `json:"task"`
+}
+
+type taskAttemptsSummary struct {
+	ID           string      `json:"id"`
+	Status       task.Status `json:"status"`
+	AttemptCount int         `json:"attempt_count"`
+}
+
+func (h *Handler) listTaskAttempts(w http.ResponseWriter, r *http.Request) {
+	id := strings.ToLower(r.PathValue("id"))
+	if !validUUID(id) {
+		writeAPIError(w, http.StatusBadRequest, "INVALID_UUID", "invalid task ID", "")
+		return
+	}
+	value, err := h.store.Get(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeAPIError(w, http.StatusNotFound, "TASK_NOT_FOUND", "task not found", "")
+		return
+	}
+	if err != nil {
+		h.internalAPIError(w, "get task attempts summary", err)
+		return
+	}
+	items, err := h.store.ListTaskAttempts(r.Context(), id)
+	if err != nil {
+		h.internalAPIError(w, "list task attempts", err)
+		return
+	}
+	if items == nil {
+		items = make([]task.Attempt, 0)
+	}
+	writeJSON(w, http.StatusOK, taskAttemptsResponse{
+		Items: items,
+		Task:  taskAttemptsSummary{ID: value.ID, Status: value.Status, AttemptCount: value.AttemptCount},
+	})
 }
 
 func (h *Handler) health(w http.ResponseWriter, _ *http.Request) {

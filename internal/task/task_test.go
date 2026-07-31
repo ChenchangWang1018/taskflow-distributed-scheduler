@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 )
@@ -38,6 +39,46 @@ func TestParseStatus(t *testing.T) {
 	}
 	if _, err := ParseStatus("CANCELLED"); err == nil {
 		t.Fatal("ParseStatus(CANCELLED) expected an error")
+	}
+}
+
+func TestParseAttemptStatus(t *testing.T) {
+	for _, value := range []string{"RUNNING", "SUCCEEDED", "FAILED", "TIMED_OUT", "ABANDONED"} {
+		if _, err := ParseAttemptStatus(value); err != nil {
+			t.Errorf("ParseAttemptStatus(%q): %v", value, err)
+		}
+	}
+	if _, err := ParseAttemptStatus("RETRYING"); err == nil {
+		t.Fatal("task-level RETRYING was accepted as an attempt outcome")
+	}
+}
+
+func TestAttemptNullableFieldsSerializeAsNull(t *testing.T) {
+	encoded, err := json.Marshal(Attempt{Status: AttemptRunning})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{`"worker_id":null`, `"completed_at":null`, `"duration_ms":null`, `"error_message":null`} {
+		if !strings.Contains(string(encoded), field) {
+			t.Fatalf("attempt JSON %s does not contain %s", encoded, field)
+		}
+	}
+}
+
+func TestAttemptValidation(t *testing.T) {
+	negative := int64(-1)
+	for _, value := range []Attempt{
+		{AttemptNumber: 0, Status: AttemptRunning},
+		{AttemptNumber: 1, Status: "UNKNOWN"},
+		{AttemptNumber: 1, Status: AttemptSucceeded, DurationMS: &negative},
+	} {
+		if err := value.Validate(); err == nil {
+			t.Fatalf("invalid attempt accepted: %#v", value)
+		}
+	}
+	zero := int64(0)
+	if err := (Attempt{AttemptNumber: 1, Status: AttemptSucceeded, DurationMS: &zero}).Validate(); err != nil {
+		t.Fatalf("valid attempt rejected: %v", err)
 	}
 }
 

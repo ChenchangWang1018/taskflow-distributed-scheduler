@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"strings"
@@ -28,6 +29,7 @@ type memoryStore struct {
 	heartbeats        chan string
 	heartbeatAttempts chan struct{}
 	heartbeatErr      error
+	attempts          map[string][]task.Attempt
 }
 
 func newMemoryStore(tasks ...task.Task) *memoryStore {
@@ -44,6 +46,7 @@ func newMemoryStore(tasks ...task.Task) *memoryStore {
 		workers:           make(map[string]store.WorkerRecord),
 		heartbeats:        make(chan string, 100),
 		heartbeatAttempts: make(chan struct{}, 100),
+		attempts:          make(map[string][]task.Attempt),
 	}
 }
 
@@ -81,6 +84,12 @@ func (s *memoryStore) Stats(context.Context) (store.SystemStats, error) {
 	return store.SystemStats{}, nil
 }
 
+func (s *memoryStore) ListTaskAttempts(_ context.Context, taskID string) ([]task.Attempt, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]task.Attempt(nil), s.attempts[taskID]...), nil
+}
+
 func (s *memoryStore) Get(_ context.Context, id string) (task.Task, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -104,6 +113,14 @@ func (s *memoryStore) Claim(_ context.Context, id, workerID string) (task.Task, 
 	value.Status = task.StatusRunning
 	value.AttemptCount++
 	value.WorkerID = &workerID
+	now := time.Now()
+	hostname := s.workers[workerID].Hostname
+	s.attempts[id] = append(s.attempts[id], task.Attempt{
+		ID: fmt.Sprintf("%s-%d", id, value.AttemptCount), TaskID: id,
+		AttemptNumber: value.AttemptCount, WorkerID: &workerID, WorkerHostname: &hostname,
+		TimeoutSeconds: value.TimeoutSeconds, Status: task.AttemptRunning,
+		StartedAt: now, CreatedAt: now, UpdatedAt: now,
+	})
 	s.tasks[id] = value
 	s.claims[id]++
 	return value, true, nil
@@ -114,6 +131,15 @@ func (s *memoryStore) Fail(
 	id, workerID, message string,
 	nextAttemptAt time.Time,
 ) (task.Status, error) {
+	return s.FailAttempt(context.Background(), id, workerID, message, nextAttemptAt, task.AttemptFailed)
+}
+
+func (s *memoryStore) FailAttempt(
+	_ context.Context,
+	id, workerID, message string,
+	nextAttemptAt time.Time,
+	attemptStatus task.AttemptStatus,
+) (task.Status, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	value, ok := s.tasks[id]
@@ -121,6 +147,9 @@ func (s *memoryStore) Fail(
 		return "", store.ErrStaleCompletion
 	}
 	if worker, exists := s.workers[workerID]; exists && worker.Status != store.WorkerActive {
+		return "", store.ErrStaleCompletion
+	}
+	if !s.closeAttempt(id, value.AttemptCount, workerID, attemptStatus, &message) {
 		return "", store.ErrStaleCompletion
 	}
 	value.ErrorMessage = &message
@@ -156,6 +185,7 @@ func (s *memoryStore) RecoverAbandonedTasks(
 			continue
 		}
 		message := "owning worker " + workerID + " went offline"
+		s.closeAttempt(id, value.AttemptCount, workerID, task.AttemptAbandoned, &message)
 		value.ErrorMessage = &message
 		value.WorkerID = nil
 		record := store.RecoveredTask{ID: id, WorkerID: workerID, AttemptCount: value.AttemptCount}
@@ -211,11 +241,44 @@ func (s *memoryStore) Complete(
 		s.mu.Unlock()
 		return store.ErrStaleCompletion
 	}
+	if !s.closeAttempt(id, value.AttemptCount, workerID, task.AttemptSucceeded, nil) {
+		s.mu.Unlock()
+		return store.ErrStaleCompletion
+	}
 	value.Status = status
 	s.tasks[id] = value
 	s.mu.Unlock()
 	s.completed <- id
 	return nil
+}
+
+func (s *memoryStore) closeAttempt(
+	id string,
+	number int,
+	workerID string,
+	status task.AttemptStatus,
+	message *string,
+) bool {
+	values := s.attempts[id]
+	for index := range values {
+		value := &values[index]
+		if value.AttemptNumber == number && value.WorkerID != nil && *value.WorkerID == workerID &&
+			value.Status == task.AttemptRunning {
+			now := time.Now()
+			duration := now.Sub(value.StartedAt).Milliseconds()
+			if duration < 0 {
+				duration = 0
+			}
+			value.Status = status
+			value.CompletedAt = &now
+			value.DurationMS = &duration
+			value.ErrorMessage = message
+			value.UpdatedAt = now
+			s.attempts[id] = values
+			return true
+		}
+	}
+	return false
 }
 
 func (s *memoryStore) RegisterWorker(_ context.Context, id, hostname string) (store.WorkerRecord, error) {
@@ -547,6 +610,10 @@ func TestAtomicClaimAllowsOnlyOneClaim(t *testing.T) {
 	if claimed != 1 {
 		t.Fatalf("successful claims = %d, want 1", claimed)
 	}
+	attempts, _ := tasks.ListTaskAttempts(context.Background(), "task-1")
+	if len(attempts) != 1 || attempts[0].AttemptNumber != 1 || attempts[0].Status != task.AttemptRunning {
+		t.Fatalf("attempts after competing claims = %#v", attempts)
+	}
 }
 
 func TestTwoWorkersDoNotExecuteSameTask(t *testing.T) {
@@ -602,6 +669,11 @@ func TestFailureTransitionsToRetryingWhenRetriesRemain(t *testing.T) {
 	}
 	if got.Status != task.StatusRetrying || got.AttemptCount != 1 || got.NextAttemptAt == nil {
 		t.Fatalf("unexpected retry state: %#v", got)
+	}
+	attempts, _ := tasks.ListTaskAttempts(context.Background(), value.ID)
+	if len(attempts) != 1 || attempts[0].Status != task.AttemptFailed ||
+		attempts[0].CompletedAt == nil || attempts[0].ErrorMessage == nil {
+		t.Fatalf("failed attempt was not closed: %#v", attempts)
 	}
 }
 
@@ -864,9 +936,39 @@ func TestWorkerRemainsHealthyAndConsumesAfterTimeout(t *testing.T) {
 	if timeoutState.Status != task.StatusFailed {
 		t.Fatalf("timed-out task status = %s, want FAILED", timeoutState.Status)
 	}
+	attempts, _ := tasks.ListTaskAttempts(context.Background(), timedOut.ID)
+	if len(attempts) != 1 || attempts[0].Status != task.AttemptTimedOut || attempts[0].DurationMS == nil {
+		t.Fatalf("timeout attempt = %#v", attempts)
+	}
 	cancel()
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestRecoveryClosesClaimedAttemptAsAbandoned(t *testing.T) {
+	value := testTask("abandoned-history")
+	value.MaxRetries = 1
+	tasks := newMemoryStore(value)
+	workerID := "offline-owner"
+	tasks.workers[workerID] = store.WorkerRecord{ID: workerID, Hostname: "worker-old", Status: store.WorkerActive}
+	claimed, ok, err := tasks.Claim(context.Background(), value.ID, workerID)
+	if err != nil || !ok || claimed.AttemptCount != 1 {
+		t.Fatalf("Claim() = %#v, %v, %v", claimed, ok, err)
+	}
+	tasks.mu.Lock()
+	worker := tasks.workers[workerID]
+	worker.Status = store.WorkerOffline
+	tasks.workers[workerID] = worker
+	tasks.mu.Unlock()
+	recovered, err := tasks.RecoverAbandonedTasks(context.Background(), time.Second, time.Minute, 1)
+	if err != nil || len(recovered) != 1 {
+		t.Fatalf("RecoverAbandonedTasks() = %#v, %v", recovered, err)
+	}
+	attempts, _ := tasks.ListTaskAttempts(context.Background(), value.ID)
+	if len(attempts) != 1 || attempts[0].Status != task.AttemptAbandoned ||
+		attempts[0].CompletedAt == nil || attempts[0].ErrorMessage == nil {
+		t.Fatalf("abandoned attempt = %#v", attempts)
 	}
 }
 

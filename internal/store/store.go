@@ -86,10 +86,12 @@ type Store interface {
 	ListWorkers(context.Context, ListOptions) ([]WorkerRecord, int, error)
 	GetWorker(context.Context, string) (WorkerRecord, error)
 	Stats(context.Context) (SystemStats, error)
+	ListTaskAttempts(context.Context, string) ([]task.Attempt, error)
 	Get(context.Context, string) (task.Task, error)
 	Claim(context.Context, string, string) (task.Task, bool, error)
 	Complete(context.Context, string, string, task.Status, *string) error
 	Fail(context.Context, string, string, string, time.Time) (task.Status, error)
+	FailAttempt(context.Context, string, string, string, time.Time, task.AttemptStatus) (task.Status, error)
 	ReadyRetries(context.Context, int) ([]string, error)
 	RecoverAbandonedTasks(context.Context, time.Duration, time.Duration, int) ([]RecoveredTask, error)
 	RegisterWorker(context.Context, string, string) (WorkerRecord, error)
@@ -301,7 +303,8 @@ func (p *Postgres) Get(ctx context.Context, id string) (task.Task, error) {
 }
 
 func (p *Postgres) Claim(ctx context.Context, id, workerID string) (task.Task, bool, error) {
-	row := p.db.QueryRowContext(ctx, `UPDATE tasks SET status = 'RUNNING',
+	row := p.db.QueryRowContext(ctx, `WITH claimed AS (
+		UPDATE tasks SET status = 'RUNNING',
 		attempt_count = attempt_count + 1, worker_id = $2, started_at = now(),
 		completed_at = NULL, next_attempt_at = NULL, updated_at = now()
 		WHERE id = $1 AND status = 'PENDING'
@@ -309,7 +312,15 @@ func (p *Postgres) Claim(ctx context.Context, id, workerID string) (task.Task, b
 			SELECT 1 FROM workers
 			WHERE workers.id = $2 AND workers.status = 'ACTIVE'
 		  )
-		RETURNING `+columns, id, workerID)
+		RETURNING tasks.*
+	), attempt AS (
+		INSERT INTO task_attempts
+			(id, task_id, attempt_number, worker_id, timeout_seconds, status, started_at)
+		SELECT gen_random_uuid(), id, attempt_count, worker_id, timeout_seconds, 'RUNNING', started_at
+		FROM claimed
+		RETURNING task_id
+	)
+	SELECT `+columns+` FROM claimed WHERE EXISTS (SELECT 1 FROM attempt)`, id, workerID)
 	value, err := scanTask(row)
 	if errors.Is(err, ErrNotFound) {
 		return task.Task{}, false, nil
@@ -321,19 +332,26 @@ func (p *Postgres) Complete(ctx context.Context, id, workerID string, status tas
 	if status != task.StatusSucceeded && status != task.StatusFailed {
 		return fmt.Errorf("invalid completion status %q", status)
 	}
-	result, err := p.db.ExecContext(ctx, `UPDATE tasks SET status = $2, error_message = $3,
-		completed_at = $4, next_attempt_at = NULL, updated_at = $4
-		WHERE id = $1 AND status = 'RUNNING' AND worker_id = $5
-		  AND EXISTS (
-			SELECT 1 FROM workers
-			WHERE workers.id = $5 AND workers.status = 'ACTIVE'
-		  )`,
-		id, status, message, time.Now().UTC(), workerID)
-	if err != nil {
-		return err
-	}
-	count, err := result.RowsAffected()
-	if err == nil && count == 0 {
+	var updatedID string
+	err := p.db.QueryRowContext(ctx, `WITH closed_attempt AS (
+		UPDATE task_attempts AS attempt SET status = $2, error_message = $3,
+			completed_at = now(), updated_at = now()
+		FROM tasks AS task
+		WHERE attempt.task_id = task.id AND task.id = $1
+		  AND attempt.attempt_number = task.attempt_count
+		  AND attempt.worker_id = $4 AND attempt.status = 'RUNNING'
+		  AND task.status = 'RUNNING' AND task.worker_id = $4
+		  AND EXISTS (SELECT 1 FROM workers WHERE id = $4 AND status = 'ACTIVE')
+		RETURNING attempt.task_id
+	), completed_task AS (
+		UPDATE tasks AS task SET status = $2, error_message = $3,
+			completed_at = now(), next_attempt_at = NULL, updated_at = now()
+		FROM closed_attempt
+		WHERE task.id = closed_attempt.task_id AND task.status = 'RUNNING' AND task.worker_id = $4
+		RETURNING task.id
+	)
+	SELECT id::text FROM completed_task`, id, status, message, workerID).Scan(&updatedID)
+	if errors.Is(err, sql.ErrNoRows) {
 		return ErrStaleCompletion
 	}
 	return err
@@ -344,19 +362,41 @@ func (p *Postgres) Fail(
 	id, workerID, message string,
 	nextAttemptAt time.Time,
 ) (task.Status, error) {
+	return p.FailAttempt(ctx, id, workerID, message, nextAttemptAt, task.AttemptFailed)
+}
+
+func (p *Postgres) FailAttempt(
+	ctx context.Context,
+	id, workerID, message string,
+	nextAttemptAt time.Time,
+	attemptStatus task.AttemptStatus,
+) (task.Status, error) {
+	if attemptStatus != task.AttemptFailed && attemptStatus != task.AttemptTimedOut {
+		return "", fmt.Errorf("invalid failed attempt status %q", attemptStatus)
+	}
 	var status string
-	err := p.db.QueryRowContext(ctx, `UPDATE tasks SET
+	err := p.db.QueryRowContext(ctx, `WITH closed_attempt AS (
+		UPDATE task_attempts AS attempt SET status = $5, error_message = $2,
+			completed_at = now(), updated_at = now()
+		FROM tasks AS task
+		WHERE attempt.task_id = task.id AND task.id = $1
+		  AND attempt.attempt_number = task.attempt_count
+		  AND attempt.worker_id = $4 AND attempt.status = 'RUNNING'
+		  AND task.status = 'RUNNING' AND task.worker_id = $4
+		  AND EXISTS (SELECT 1 FROM workers WHERE id = $4 AND status = 'ACTIVE')
+		RETURNING attempt.task_id
+	), failed_task AS (
+		UPDATE tasks AS task SET
 		status = CASE WHEN attempt_count <= max_retries THEN 'RETRYING' ELSE 'FAILED' END,
 		error_message = $2,
 		next_attempt_at = CASE WHEN attempt_count <= max_retries THEN $3::timestamptz ELSE NULL END,
 		completed_at = CASE WHEN attempt_count <= max_retries THEN NULL ELSE now() END,
 		updated_at = now()
-		WHERE id = $1 AND status = 'RUNNING' AND worker_id = $4
-		  AND EXISTS (
-			SELECT 1 FROM workers
-			WHERE workers.id = $4 AND workers.status = 'ACTIVE'
-		  )
-		RETURNING status`, id, message, nextAttemptAt, workerID).Scan(&status)
+		FROM closed_attempt
+		WHERE task.id = closed_attempt.task_id AND task.status = 'RUNNING' AND task.worker_id = $4
+		RETURNING task.status
+	)
+	SELECT status FROM failed_task`, id, message, nextAttemptAt, workerID, attemptStatus).Scan(&status)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", ErrStaleCompletion
 	}
@@ -366,19 +406,66 @@ func (p *Postgres) Fail(
 	return task.ParseStatus(status)
 }
 
+func (p *Postgres) ListTaskAttempts(ctx context.Context, taskID string) ([]task.Attempt, error) {
+	rows, err := p.db.QueryContext(ctx, `SELECT attempt.id::text, attempt.task_id::text,
+		attempt.attempt_number, attempt.worker_id::text, worker.hostname,
+		attempt.timeout_seconds, attempt.status, attempt.started_at, attempt.completed_at,
+		CASE WHEN attempt.completed_at IS NULL THEN NULL
+			ELSE GREATEST(0, floor(extract(epoch FROM (attempt.completed_at - attempt.started_at)) * 1000))::bigint
+		END,
+		attempt.error_message, attempt.created_at, attempt.updated_at
+		FROM task_attempts AS attempt
+		LEFT JOIN workers AS worker ON worker.id = attempt.worker_id
+		WHERE attempt.task_id = $1 ORDER BY attempt.attempt_number ASC`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := make([]task.Attempt, 0)
+	for rows.Next() {
+		var value task.Attempt
+		var status string
+		if err := rows.Scan(&value.ID, &value.TaskID, &value.AttemptNumber, &value.WorkerID,
+			&value.WorkerHostname, &value.TimeoutSeconds, &status, &value.StartedAt,
+			&value.CompletedAt, &value.DurationMS, &value.ErrorMessage, &value.CreatedAt,
+			&value.UpdatedAt); err != nil {
+			return nil, err
+		}
+		value.Status, err = task.ParseAttemptStatus(status)
+		if err != nil {
+			return nil, err
+		}
+		if err := value.Validate(); err != nil {
+			return nil, err
+		}
+		items = append(items, value)
+	}
+	return items, rows.Err()
+}
+
 func (p *Postgres) RecoverAbandonedTasks(
 	ctx context.Context,
 	baseDelay, maxDelay time.Duration,
 	limit int,
 ) ([]RecoveredTask, error) {
 	rows, err := p.db.QueryContext(ctx, `WITH abandoned AS (
-			SELECT task.id, task.worker_id
+			SELECT task.id, task.worker_id, task.attempt_count
 			FROM tasks AS task
 			JOIN workers AS worker ON worker.id = task.worker_id
 			WHERE task.status = 'RUNNING' AND worker.status = 'OFFLINE'
 			ORDER BY task.started_at
 			LIMIT $3
 			FOR UPDATE OF task SKIP LOCKED
+		), closed_attempt AS (
+			UPDATE task_attempts AS attempt
+			SET status = 'ABANDONED', completed_at = now(),
+				error_message = 'owning worker went offline', updated_at = now()
+			FROM abandoned
+			WHERE attempt.task_id = abandoned.id
+			  AND attempt.attempt_number = abandoned.attempt_count
+			  AND attempt.worker_id = abandoned.worker_id
+			  AND attempt.status = 'RUNNING'
+			RETURNING attempt.task_id
 		)
 		UPDATE tasks AS task
 		SET status = CASE WHEN task.attempt_count <= task.max_retries THEN 'RETRYING' ELSE 'FAILED' END,

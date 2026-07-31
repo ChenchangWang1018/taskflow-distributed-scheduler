@@ -9,6 +9,7 @@ import (
 )
 
 type Status string
+type AttemptStatus string
 
 const (
 	DefaultTimeoutSeconds = 60
@@ -20,7 +21,23 @@ const (
 	StatusRetrying  Status = "RETRYING"
 	StatusSucceeded Status = "SUCCEEDED"
 	StatusFailed    Status = "FAILED"
+
+	AttemptRunning   AttemptStatus = "RUNNING"
+	AttemptSucceeded AttemptStatus = "SUCCEEDED"
+	AttemptFailed    AttemptStatus = "FAILED"
+	AttemptTimedOut  AttemptStatus = "TIMED_OUT"
+	AttemptAbandoned AttemptStatus = "ABANDONED"
 )
+
+func ParseAttemptStatus(value string) (AttemptStatus, error) {
+	status := AttemptStatus(value)
+	switch status {
+	case AttemptRunning, AttemptSucceeded, AttemptFailed, AttemptTimedOut, AttemptAbandoned:
+		return status, nil
+	default:
+		return "", fmt.Errorf("invalid attempt status %q", value)
+	}
+}
 
 func ParseStatus(value string) (Status, error) {
 	status := Status(value)
@@ -47,6 +64,35 @@ type Task struct {
 	NextAttemptAt  *time.Time      `json:"next_attempt_at"`
 	WorkerID       *string         `json:"worker_id"`
 	TimeoutSeconds int             `json:"timeout_seconds"`
+}
+
+type Attempt struct {
+	ID             string        `json:"id"`
+	TaskID         string        `json:"task_id"`
+	AttemptNumber  int           `json:"attempt_number"`
+	WorkerID       *string       `json:"worker_id"`
+	WorkerHostname *string       `json:"worker_hostname"`
+	TimeoutSeconds int           `json:"timeout_seconds"`
+	Status         AttemptStatus `json:"status"`
+	StartedAt      time.Time     `json:"started_at"`
+	CompletedAt    *time.Time    `json:"completed_at"`
+	DurationMS     *int64        `json:"duration_ms"`
+	ErrorMessage   *string       `json:"error_message"`
+	CreatedAt      time.Time     `json:"created_at"`
+	UpdatedAt      time.Time     `json:"updated_at"`
+}
+
+func (a Attempt) Validate() error {
+	if a.AttemptNumber < 1 {
+		return errors.New("attempt_number must be positive")
+	}
+	if _, err := ParseAttemptStatus(string(a.Status)); err != nil {
+		return err
+	}
+	if a.DurationMS != nil && *a.DurationMS < 0 {
+		return errors.New("duration_ms must not be negative")
+	}
+	return nil
 }
 
 type CreateRequest struct {
