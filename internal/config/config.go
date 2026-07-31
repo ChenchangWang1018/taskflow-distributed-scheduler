@@ -11,22 +11,23 @@ import (
 )
 
 type Config struct {
-	APIPort              string
-	DatabaseURL          string
-	RedisAddr            string
-	RedisPassword        string
-	RedisDB              int
-	QueueName            string
-	Concurrency          int
-	RetryBaseDelay       time.Duration
-	RetryMaxDelay        time.Duration
-	RetryPollInterval    time.Duration
-	HeartbeatInterval    time.Duration
-	OfflineThreshold     time.Duration
-	MonitorPollInterval  time.Duration
-	RecoveryPollInterval time.Duration
-	TaskDefaultTimeout   time.Duration
-	CORSAllowedOrigins   []string
+	APIPort                  string
+	DatabaseURL              string
+	RedisAddr                string
+	RedisPassword            string
+	RedisDB                  int
+	QueueName                string
+	Concurrency              int
+	RetryBaseDelay           time.Duration
+	RetryMaxDelay            time.Duration
+	RetryPollInterval        time.Duration
+	HeartbeatInterval        time.Duration
+	OfflineThreshold         time.Duration
+	MonitorPollInterval      time.Duration
+	RecoveryPollInterval     time.Duration
+	TaskDefaultTimeout       time.Duration
+	CORSAllowedOrigins       []string
+	CancellationPollInterval time.Duration
 }
 
 func Load() (Config, error) {
@@ -104,7 +105,20 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	cfg.CORSAllowedOrigins = origins
+	cancellationPollMS, err := boundedInteger("TASK_CANCELLATION_POLL_INTERVAL_MS", 500, 100, 10000)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.CancellationPollInterval = time.Duration(cancellationPollMS) * time.Millisecond
 	return cfg, nil
+}
+
+func boundedInteger(key string, fallback, minimum, maximum int) (int, error) {
+	value, err := strconv.Atoi(envOrDefault(key, strconv.Itoa(fallback)))
+	if err != nil || value < minimum || value > maximum {
+		return 0, fmt.Errorf("%s must be an integer between %d and %d", key, minimum, maximum)
+	}
+	return value, nil
 }
 
 func parseOrigins(value string) ([]string, error) {

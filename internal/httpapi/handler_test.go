@@ -117,6 +117,41 @@ func (f *fakeStore) FailAttempt(
 ) (task.Status, error) {
 	return task.StatusFailed, nil
 }
+func (f *fakeStore) RequestTaskCancellation(_ context.Context, id string) (task.Task, store.CancellationResult, error) {
+	if f.err != nil {
+		return task.Task{}, "", f.err
+	}
+	for index := range f.tasks {
+		value := &f.tasks[index]
+		if value.ID != id {
+			continue
+		}
+		now := time.Now()
+		switch value.Status {
+		case task.StatusPending, task.StatusRetrying:
+			value.Status = task.StatusCancelled
+			value.CancellationRequestedAt = &now
+			value.NextAttemptAt = nil
+			return *value, store.CancellationImmediate, nil
+		case task.StatusRunning:
+			pending := value.CancellationRequestedAt != nil
+			value.CancellationRequestedAt = &now
+			if pending {
+				return *value, store.CancellationPending, nil
+			}
+			return *value, store.CancellationRequested, nil
+		default:
+			return *value, store.CancellationTerminal, nil
+		}
+	}
+	return task.Task{}, "", store.ErrNotFound
+}
+func (f *fakeStore) IsTaskCancellationRequested(context.Context, string, string, int) (bool, error) {
+	return false, nil
+}
+func (f *fakeStore) CompleteTaskCancellation(context.Context, string, string, int, string) error {
+	return nil
+}
 func (f *fakeStore) ReadyRetries(context.Context, int) ([]string, error) { return nil, nil }
 func (f *fakeStore) RecoverAbandonedTasks(
 	context.Context,
@@ -400,7 +435,7 @@ func TestStatsEndpointIncludesZeroCountsAndRFC3339Time(t *testing.T) {
 		t.Fatal(err)
 	}
 	tasks := body["tasks"].(map[string]any)
-	for _, key := range []string{"total", "pending", "running", "retrying", "succeeded", "failed"} {
+	for _, key := range []string{"total", "pending", "running", "retrying", "succeeded", "failed", "cancelled"} {
 		if _, ok := tasks[key]; !ok {
 			t.Fatalf("missing task statistic %q", key)
 		}
@@ -528,6 +563,44 @@ func TestTaskAttemptsEndpointErrorsAndEmptyHistory(t *testing.T) {
 			var body map[string]map[string]any
 			if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil || body["error"]["code"] == "" {
 				t.Fatalf("structured error = %s, %v", response.Body.String(), err)
+			}
+		}
+	}
+}
+
+func TestCancelTaskEndpoint(t *testing.T) {
+	pendingID := "00000000-0000-4000-8000-000000000031"
+	runningID := "00000000-0000-4000-8000-000000000032"
+	succeededID := "00000000-0000-4000-8000-000000000033"
+	tasks := &fakeStore{tasks: []task.Task{
+		{ID: pendingID, Status: task.StatusPending},
+		{ID: runningID, Status: task.StatusRunning},
+		{ID: succeededID, Status: task.StatusSucceeded},
+	}}
+	handler := NewHandler(tasks, &fakeQueue{}, log.New(io.Discard, "", 0))
+	tests := []struct {
+		path      string
+		code      int
+		errorCode string
+	}{
+		{"/api/tasks/" + pendingID + "/cancel", http.StatusOK, ""},
+		{"/api/tasks/" + runningID + "/cancel", http.StatusAccepted, ""},
+		{"/api/tasks/" + runningID + "/cancel", http.StatusAccepted, ""},
+		{"/api/tasks/" + succeededID + "/cancel", http.StatusConflict, "TASK_NOT_CANCELLABLE"},
+		{"/api/tasks/bad/cancel", http.StatusBadRequest, "INVALID_UUID"},
+		{"/api/tasks/00000000-0000-4000-8000-000000000099/cancel", http.StatusNotFound, "TASK_NOT_FOUND"},
+		{"/api/tasks/" + pendingID + "/cancel", http.StatusConflict, "TASK_NOT_CANCELLABLE"},
+	}
+	for _, test := range tests {
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, test.path, nil))
+		if response.Code != test.code || response.Header().Get("Content-Type") != "application/json" {
+			t.Fatalf("%s = %d %s", test.path, response.Code, response.Body.String())
+		}
+		if test.errorCode != "" {
+			var body map[string]map[string]any
+			if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil || body["error"]["code"] != test.errorCode {
+				t.Fatalf("error response = %s, %v", response.Body.String(), err)
 			}
 		}
 	}

@@ -21,18 +21,20 @@ const (
 	StatusRetrying  Status = "RETRYING"
 	StatusSucceeded Status = "SUCCEEDED"
 	StatusFailed    Status = "FAILED"
+	StatusCancelled Status = "CANCELLED"
 
 	AttemptRunning   AttemptStatus = "RUNNING"
 	AttemptSucceeded AttemptStatus = "SUCCEEDED"
 	AttemptFailed    AttemptStatus = "FAILED"
 	AttemptTimedOut  AttemptStatus = "TIMED_OUT"
 	AttemptAbandoned AttemptStatus = "ABANDONED"
+	AttemptCancelled AttemptStatus = "CANCELLED"
 )
 
 func ParseAttemptStatus(value string) (AttemptStatus, error) {
 	status := AttemptStatus(value)
 	switch status {
-	case AttemptRunning, AttemptSucceeded, AttemptFailed, AttemptTimedOut, AttemptAbandoned:
+	case AttemptRunning, AttemptSucceeded, AttemptFailed, AttemptTimedOut, AttemptAbandoned, AttemptCancelled:
 		return status, nil
 	default:
 		return "", fmt.Errorf("invalid attempt status %q", value)
@@ -42,7 +44,7 @@ func ParseAttemptStatus(value string) (AttemptStatus, error) {
 func ParseStatus(value string) (Status, error) {
 	status := Status(value)
 	switch status {
-	case StatusPending, StatusRunning, StatusRetrying, StatusSucceeded, StatusFailed:
+	case StatusPending, StatusRunning, StatusRetrying, StatusSucceeded, StatusFailed, StatusCancelled:
 		return status, nil
 	default:
 		return "", fmt.Errorf("invalid task status %q", value)
@@ -50,20 +52,21 @@ func ParseStatus(value string) (Status, error) {
 }
 
 type Task struct {
-	ID             string          `json:"id"`
-	Type           string          `json:"type"`
-	Payload        json.RawMessage `json:"payload"`
-	Status         Status          `json:"status"`
-	ErrorMessage   *string         `json:"error_message"`
-	CreatedAt      time.Time       `json:"created_at"`
-	UpdatedAt      time.Time       `json:"updated_at"`
-	StartedAt      *time.Time      `json:"started_at"`
-	CompletedAt    *time.Time      `json:"completed_at"`
-	AttemptCount   int             `json:"attempt_count"`
-	MaxRetries     int             `json:"max_retries"`
-	NextAttemptAt  *time.Time      `json:"next_attempt_at"`
-	WorkerID       *string         `json:"worker_id"`
-	TimeoutSeconds int             `json:"timeout_seconds"`
+	ID                      string          `json:"id"`
+	Type                    string          `json:"type"`
+	Payload                 json.RawMessage `json:"payload"`
+	Status                  Status          `json:"status"`
+	ErrorMessage            *string         `json:"error_message"`
+	CreatedAt               time.Time       `json:"created_at"`
+	UpdatedAt               time.Time       `json:"updated_at"`
+	StartedAt               *time.Time      `json:"started_at"`
+	CompletedAt             *time.Time      `json:"completed_at"`
+	AttemptCount            int             `json:"attempt_count"`
+	MaxRetries              int             `json:"max_retries"`
+	NextAttemptAt           *time.Time      `json:"next_attempt_at"`
+	WorkerID                *string         `json:"worker_id"`
+	TimeoutSeconds          int             `json:"timeout_seconds"`
+	CancellationRequestedAt *time.Time      `json:"cancellation_requested_at"`
 }
 
 type Attempt struct {

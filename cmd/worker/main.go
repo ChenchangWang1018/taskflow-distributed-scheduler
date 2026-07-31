@@ -53,6 +53,7 @@ func main() {
 		cfg.RetryBaseDelay,
 		cfg.RetryMaxDelay,
 		cfg.HeartbeatInterval,
+		cfg.CancellationPollInterval,
 	).Run(ctx); err != nil {
 		logger.Fatalf("%s %v", workerName, err)
 	}

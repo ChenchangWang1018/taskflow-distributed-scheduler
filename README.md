@@ -4,7 +4,7 @@
 
 TaskFlow is a distributed asynchronous task execution system built with Go, PostgreSQL, and Redis. It separates task submission from execution, distributes queued work across independent worker processes, and prevents duplicate execution through atomic PostgreSQL task claiming.
 
-The current implementation covers Phase 1 through Phase 3C-2 reliability, Phase 4A dashboard-ready operational APIs, and Phase 4B persistent execution-attempt timelines. It is an educational portfolio project, not a production-ready or fully fault-tolerant task platform. The project provides dashboard data APIs only; the frontend dashboard is not implemented.
+The current implementation covers Phase 1 through Phase 3C-2 reliability and Phase 4A–4C operational APIs, including persistent attempt timelines and cooperative task cancellation. It is an educational portfolio project, not a production-ready or fully fault-tolerant task platform. The project provides dashboard data APIs only; the frontend dashboard is not implemented.
 
 ## Current features
 
@@ -39,6 +39,9 @@ The current implementation covers Phase 1 through Phase 3C-2 reliability, Phase 
 - Immutable per-claim execution-attempt history
 - Distinct `SUCCEEDED`, `FAILED`, `TIMED_OUT`, and `ABANDONED` attempt outcomes
 - Task execution timeline API with worker identity and duration
+- Atomic cancellation of pending and retrying tasks
+- Cooperative cross-process cancellation of running attempts
+- Cancellation-aware attempt history, statistics, retries, and recovery
 - Docker Compose local deployment
 - Automated Go tests, race detection, and vet verification
 
@@ -269,6 +272,7 @@ docker compose down
 | `GET` | `/api/tasks` | List tasks by newest creation time |
 | `GET` | `/api/tasks/{id}` | Retrieve one task by UUID |
 | `GET` | `/api/tasks/{id}/attempts` | Retrieve the task's execution-attempt timeline |
+| `POST` | `/api/tasks/{id}/cancel` | Cancel queued work or request running-attempt cancellation |
 | `GET` | `/api/workers` | List and inspect worker lifecycle state |
 | `GET` | `/api/workers/{id}` | Retrieve a worker and its running-task count |
 | `GET` | `/api/stats` | Return current dashboard summary counts |
@@ -281,7 +285,7 @@ Errors are returned as JSON. Unsupported task types and invalid sleep durations 
 
 | Parameter | Rules |
 | --- | --- |
-| `status` | Case-insensitive `PENDING`, `RUNNING`, `RETRYING`, `SUCCEEDED`, or `FAILED` |
+| `status` | Case-insensitive `PENDING`, `RUNNING`, `RETRYING`, `SUCCEEDED`, `FAILED`, or `CANCELLED` |
 | `type` | Exact trimmed task type; an explicitly empty value is rejected |
 | `limit` | Integer 1–100; default 20 |
 | `offset` | Non-negative integer; default 0 |
@@ -315,6 +319,27 @@ New Phase 4A endpoint errors use a stable shape:
 ```
 
 Existing task creation and task-detail errors retain their original response shape for compatibility. Unexpected database details are logged server-side and are not returned to clients.
+
+### Task cancellation
+
+`POST /api/tasks/{id}/cancel` accepts no request body and supports `PENDING`, `RETRYING`, and `RUNNING` tasks:
+
+| Current state | Response | Result |
+| --- | --- | --- |
+| `PENDING` | 200 | Immediately becomes `CANCELLED`; no attempt is created |
+| `RETRYING` | 200 | Immediately becomes `CANCELLED`; `next_attempt_at` is cleared |
+| `RUNNING` | 202 | Remains `RUNNING` with `cancellation_requested_at` until its worker acknowledges cancellation |
+| Terminal | 409 | `TASK_NOT_CANCELLABLE` structured error |
+
+A repeated request while running cancellation is pending returns 202 without duplicating state changes. Once the task is `CANCELLED`, another request returns 409.
+
+PostgreSQL is the cross-process source of truth. Each running attempt checks its guarded task row every `TASK_CANCELLATION_POLL_INTERVAL_MS` and cancels its execution context when it observes a request. The worker then atomically changes the task and matching attempt to `CANCELLED`, records `task cancelled by request`, clears ownership, and releases its execution slot.
+
+Cancellation, timeout, success, failure, and abandoned recovery all require the current task status, worker ownership, and attempt number. Only one terminal transition can win. Late results cannot overwrite `CANCELLED`; recovery ignores completed cancellation; and the scheduler selects only `RETRYING` tasks.
+
+Cancelling a `PENDING` task can leave a stale ID in Redis. PostgreSQL remains authoritative: atomic claim rejects `CANCELLED`, `attempt_count` remains unchanged, and no attempt row is created.
+
+Cancellation is cooperative, not rollback. Code that ignores context may continue producing effects after TaskFlow stops waiting, and already-issued external side effects cannot necessarily be undone.
 
 ### Task attempt history
 
@@ -389,6 +414,7 @@ Do not commit a real `.env` file. `.env.example` contains safe local-development
 | `TASK_RECOVERY_POLL_INTERVAL_SECONDS` | `5` | Abandoned-task recovery polling interval |
 | `TASK_DEFAULT_TIMEOUT_SECONDS` | `60` | Timeout used when a task request omits `timeout_seconds` |
 | `CORS_ALLOWED_ORIGINS` | `http://localhost:3000,http://localhost:5173` | Comma-separated exact frontend origins |
+| `TASK_CANCELLATION_POLL_INTERVAL_MS` | `500` | Cancellation polling interval; accepts 100–10000ms |
 | `TASKFLOW_HOST_PORT` | `8080` | Host port published by Compose |
 
 `WORKER_CONCURRENCY` accepts values from 1 to 100. Docker Compose reads it from the invoking environment and resolves to `2` when it is unset.
@@ -591,7 +617,6 @@ The expected flow is `RUNNING -> RETRYING -> PENDING -> RUNNING -> SUCCEEDED`, w
 The following features are not implemented:
 
 - Task leases
-- User-triggered task cancellation
 - Production authentication and authorization
 - Frontend dashboard
 - Real-time WebSocket or SSE updates
@@ -656,6 +681,9 @@ Current implementation limitations:
 - [x] Persist one history record per successful task claim
 - [x] Record success, failure, timeout, and abandoned attempt outcomes
 - [x] Add the task execution timeline API
+- [x] Add pending and retrying task cancellation
+- [x] Add cooperative running-attempt cancellation
+- [x] Integrate cancellation with attempt history and stale-result protection
 - [ ] Build the frontend monitoring dashboard
 - [ ] Add real-time updates
 - [ ] Add historical metrics and performance benchmarking

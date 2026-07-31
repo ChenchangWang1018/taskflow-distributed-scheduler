@@ -32,18 +32,18 @@ func TestCreateRequestValidate(t *testing.T) {
 }
 
 func TestParseStatus(t *testing.T) {
-	for _, value := range []string{"PENDING", "RUNNING", "RETRYING", "SUCCEEDED", "FAILED"} {
+	for _, value := range []string{"PENDING", "RUNNING", "RETRYING", "SUCCEEDED", "FAILED", "CANCELLED"} {
 		if _, err := ParseStatus(value); err != nil {
 			t.Errorf("ParseStatus(%q): %v", value, err)
 		}
 	}
-	if _, err := ParseStatus("CANCELLED"); err == nil {
-		t.Fatal("ParseStatus(CANCELLED) expected an error")
+	if _, err := ParseStatus("PAUSED"); err == nil {
+		t.Fatal("ParseStatus(PAUSED) expected an error")
 	}
 }
 
 func TestParseAttemptStatus(t *testing.T) {
-	for _, value := range []string{"RUNNING", "SUCCEEDED", "FAILED", "TIMED_OUT", "ABANDONED"} {
+	for _, value := range []string{"RUNNING", "SUCCEEDED", "FAILED", "TIMED_OUT", "ABANDONED", "CANCELLED"} {
 		if _, err := ParseAttemptStatus(value); err != nil {
 			t.Errorf("ParseAttemptStatus(%q): %v", value, err)
 		}

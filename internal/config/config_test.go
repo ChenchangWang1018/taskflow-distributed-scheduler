@@ -31,6 +31,21 @@ func TestHeartbeatDefaults(t *testing.T) {
 	if cfg.TaskDefaultTimeout != 60*time.Second {
 		t.Fatalf("task default timeout = %s, want 60s", cfg.TaskDefaultTimeout)
 	}
+	if cfg.CancellationPollInterval != 500*time.Millisecond {
+		t.Fatalf("cancellation poll interval = %s, want 500ms", cfg.CancellationPollInterval)
+	}
+}
+
+func TestCancellationPollIntervalValidation(t *testing.T) {
+	for _, value := range []string{"99", "10001", "invalid"} {
+		t.Run(value, func(t *testing.T) {
+			t.Setenv("DATABASE_URL", "postgres://example")
+			t.Setenv("TASK_CANCELLATION_POLL_INTERVAL_MS", value)
+			if _, err := Load(); err == nil || !strings.Contains(err.Error(), "TASK_CANCELLATION_POLL_INTERVAL_MS") {
+				t.Fatalf("Load() error = %v", err)
+			}
+		})
+	}
 }
 
 func TestTaskDefaultTimeoutValidation(t *testing.T) {

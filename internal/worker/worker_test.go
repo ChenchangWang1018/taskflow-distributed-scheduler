@@ -84,6 +84,173 @@ func (s *memoryStore) Stats(context.Context) (store.SystemStats, error) {
 	return store.SystemStats{}, nil
 }
 
+func (s *memoryStore) RequestTaskCancellation(_ context.Context, id string) (task.Task, store.CancellationResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	value, ok := s.tasks[id]
+	if !ok {
+		return task.Task{}, "", store.ErrNotFound
+	}
+	now := time.Now()
+	switch value.Status {
+	case task.StatusPending, task.StatusRetrying:
+		value.Status = task.StatusCancelled
+		value.CancellationRequestedAt = &now
+		value.NextAttemptAt = nil
+		value.WorkerID = nil
+		value.CompletedAt = &now
+		message := "task cancelled by request"
+		value.ErrorMessage = &message
+		s.tasks[id] = value
+		return value, store.CancellationImmediate, nil
+	case task.StatusRunning:
+		pending := value.CancellationRequestedAt != nil
+		value.CancellationRequestedAt = &now
+		s.tasks[id] = value
+		if pending {
+			return value, store.CancellationPending, nil
+		}
+		return value, store.CancellationRequested, nil
+	default:
+		return value, store.CancellationTerminal, nil
+	}
+}
+
+func TestPendingAndRetryingCancellationCannotExecute(t *testing.T) {
+	for _, status := range []task.Status{task.StatusPending, task.StatusRetrying} {
+		t.Run(string(status), func(t *testing.T) {
+			value := testTask("cancel-before-run-" + string(status))
+			value.Status = status
+			if status == task.StatusRetrying {
+				next := time.Now().Add(time.Hour)
+				value.NextAttemptAt = &next
+				staleWorkerID := "stale-owner"
+				value.WorkerID = &staleWorkerID
+			}
+			tasks := newMemoryStore(value)
+			cancelled, result, err := tasks.RequestTaskCancellation(context.Background(), value.ID)
+			if err != nil || result != store.CancellationImmediate || cancelled.Status != task.StatusCancelled {
+				t.Fatalf("RequestTaskCancellation() = %#v, %s, %v", cancelled, result, err)
+			}
+			if cancelled.AttemptCount != value.AttemptCount || cancelled.NextAttemptAt != nil || cancelled.WorkerID != nil {
+				t.Fatalf("cancelled state = %#v", cancelled)
+			}
+			if _, claimed, _ := tasks.Claim(context.Background(), value.ID, "worker"); claimed {
+				t.Fatal("stale queue message claimed a CANCELLED task")
+			}
+			attempts, _ := tasks.ListTaskAttempts(context.Background(), value.ID)
+			if len(attempts) != 0 {
+				t.Fatalf("unstarted cancellation fabricated attempts: %#v", attempts)
+			}
+			ready, _ := tasks.ReadyRetries(context.Background(), 10)
+			if len(ready) != 0 {
+				t.Fatalf("cancelled retry became ready: %#v", ready)
+			}
+		})
+	}
+}
+
+func TestRunningCancellationKeepsWorkerHealthy(t *testing.T) {
+	first := testTask("running-cancel")
+	first.TimeoutSeconds = 10
+	second := testTask("after-cancel")
+	tasks := newMemoryStore(first, second)
+	queue := &channelQueue{ids: make(chan string, 2)}
+	queue.ids <- first.ID
+	queue.ids <- second.ID
+	worker := New(tasks, queue, log.New(io.Discard, "", 0), "cancel-worker", "worker-cancel",
+		"test-host", 1, time.Second, time.Minute, time.Hour, 10*time.Millisecond)
+	var calls int
+	var callsMu sync.Mutex
+	worker.sleep = func(ctx context.Context, _ time.Duration) error {
+		callsMu.Lock()
+		calls++
+		call := calls
+		callsMu.Unlock()
+		if call == 1 {
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		return nil
+	}
+	ctx, stop := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- worker.Run(ctx) }()
+	<-tasks.registered
+	deadline := time.After(time.Second)
+	for {
+		tasks.mu.Lock()
+		claimed := tasks.claims[first.ID] == 1
+		tasks.mu.Unlock()
+		if claimed {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("first task was not claimed")
+		default:
+			time.Sleep(time.Millisecond)
+		}
+	}
+	if _, result, err := tasks.RequestTaskCancellation(context.Background(), first.ID); err != nil || result != store.CancellationRequested {
+		t.Fatalf("request cancellation = %s, %v", result, err)
+	}
+	select {
+	case completedID := <-tasks.completed:
+		if completedID != second.ID {
+			t.Fatalf("completed = %s, want %s", completedID, second.ID)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("worker did not execute another task after cancellation")
+	}
+	cancelled, _ := tasks.Get(context.Background(), first.ID)
+	attempts, _ := tasks.ListTaskAttempts(context.Background(), first.ID)
+	if cancelled.Status != task.StatusCancelled || cancelled.AttemptCount != 1 ||
+		len(attempts) != 1 || attempts[0].Status != task.AttemptCancelled || attempts[0].CompletedAt == nil {
+		t.Fatalf("cancelled task/attempt = %#v / %#v", cancelled, attempts)
+	}
+	tasks.mu.Lock()
+	workerStatus := tasks.workers["cancel-worker"].Status
+	tasks.mu.Unlock()
+	if workerStatus != store.WorkerActive {
+		t.Fatalf("worker status = %s", workerStatus)
+	}
+	stop()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (s *memoryStore) IsTaskCancellationRequested(_ context.Context, id, workerID string, attempt int) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	value, ok := s.tasks[id]
+	return ok && value.Status == task.StatusRunning && value.WorkerID != nil &&
+		*value.WorkerID == workerID && value.AttemptCount == attempt &&
+		value.CancellationRequestedAt != nil, nil
+}
+
+func (s *memoryStore) CompleteTaskCancellation(
+	_ context.Context, id, workerID string, attempt int, message string,
+) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	value, ok := s.tasks[id]
+	if !ok || value.Status != task.StatusRunning || value.WorkerID == nil ||
+		*value.WorkerID != workerID || value.AttemptCount != attempt || value.CancellationRequestedAt == nil {
+		return store.ErrStaleCompletion
+	}
+	if !s.closeAttempt(id, attempt, workerID, task.AttemptCancelled, &message) {
+		return store.ErrStaleCompletion
+	}
+	value.Status = task.StatusCancelled
+	value.ErrorMessage = &message
+	value.WorkerID = nil
+	value.NextAttemptAt = nil
+	s.tasks[id] = value
+	return nil
+}
+
 func (s *memoryStore) ListTaskAttempts(_ context.Context, taskID string) ([]task.Attempt, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -160,6 +327,7 @@ func (s *memoryStore) FailAttempt(
 		value.Status = task.StatusFailed
 		value.NextAttemptAt = nil
 	}
+	value.WorkerID = nil
 	s.tasks[id] = value
 	return value.Status, nil
 }
@@ -218,6 +386,7 @@ func (s *memoryStore) ReadyRetries(_ context.Context, limit int) ([]string, erro
 		if value.Status == task.StatusRetrying && value.NextAttemptAt != nil && !value.NextAttemptAt.After(now) {
 			value.Status = task.StatusPending
 			value.NextAttemptAt = nil
+			value.WorkerID = nil
 			s.tasks[id] = value
 			ids = append(ids, id)
 		}
@@ -246,6 +415,7 @@ func (s *memoryStore) Complete(
 		return store.ErrStaleCompletion
 	}
 	value.Status = status
+	value.WorkerID = nil
 	s.tasks[id] = value
 	s.mu.Unlock()
 	s.completed <- id
@@ -649,6 +819,11 @@ func TestTwoWorkersDoNotExecuteSameTask(t *testing.T) {
 	if tasks.claims["task-1"] != 1 {
 		t.Fatalf("task claims = %d, want 1", tasks.claims["task-1"])
 	}
+	completedTask, _ := tasks.Get(context.Background(), "task-1")
+	attempts, _ := tasks.ListTaskAttempts(context.Background(), "task-1")
+	if completedTask.WorkerID != nil || len(attempts) != 1 || attempts[0].WorkerID == nil {
+		t.Fatalf("completion ownership = task %#v, attempts %#v", completedTask, attempts)
+	}
 }
 
 func TestFailureTransitionsToRetryingWhenRetriesRemain(t *testing.T) {
@@ -667,12 +842,12 @@ func TestFailureTransitionsToRetryingWhenRetriesRemain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Status != task.StatusRetrying || got.AttemptCount != 1 || got.NextAttemptAt == nil {
+	if got.Status != task.StatusRetrying || got.AttemptCount != 1 || got.NextAttemptAt == nil || got.WorkerID != nil {
 		t.Fatalf("unexpected retry state: %#v", got)
 	}
 	attempts, _ := tasks.ListTaskAttempts(context.Background(), value.ID)
 	if len(attempts) != 1 || attempts[0].Status != task.AttemptFailed ||
-		attempts[0].CompletedAt == nil || attempts[0].ErrorMessage == nil {
+		attempts[0].CompletedAt == nil || attempts[0].ErrorMessage == nil || attempts[0].WorkerID == nil {
 		t.Fatalf("failed attempt was not closed: %#v", attempts)
 	}
 }
@@ -693,7 +868,7 @@ func TestFailureTransitionsToFailedWhenRetriesExhausted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Status != task.StatusFailed || got.AttemptCount != 1 || got.NextAttemptAt != nil {
+	if got.Status != task.StatusFailed || got.AttemptCount != 1 || got.NextAttemptAt != nil || got.WorkerID != nil {
 		t.Fatalf("unexpected terminal state: %#v", got)
 	}
 }
@@ -862,7 +1037,7 @@ func TestTimeoutUsesRetrySemanticsWithoutIncrementingAttempt(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got.Status != test.wantStatus || got.AttemptCount != 1 {
+			if got.Status != test.wantStatus || got.AttemptCount != 1 || got.WorkerID != nil {
 				t.Fatalf("timeout state = %#v, want status %s and attempt 1", got, test.wantStatus)
 			}
 			if got.ErrorMessage == nil || !strings.Contains(*got.ErrorMessage, "timed out after 1s") {
@@ -870,6 +1045,10 @@ func TestTimeoutUsesRetrySemanticsWithoutIncrementingAttempt(t *testing.T) {
 			}
 			if test.wantStatus == task.StatusRetrying && got.NextAttemptAt == nil {
 				t.Fatal("retrying timeout has no next_attempt_at")
+			}
+			attempts, _ := tasks.ListTaskAttempts(context.Background(), value.ID)
+			if len(attempts) != 1 || attempts[0].Status != task.AttemptTimedOut || attempts[0].WorkerID == nil {
+				t.Fatalf("timeout attempt lost historical ownership: %#v", attempts)
 			}
 		})
 	}
@@ -969,6 +1148,34 @@ func TestRecoveryClosesClaimedAttemptAsAbandoned(t *testing.T) {
 	if len(attempts) != 1 || attempts[0].Status != task.AttemptAbandoned ||
 		attempts[0].CompletedAt == nil || attempts[0].ErrorMessage == nil {
 		t.Fatalf("abandoned attempt = %#v", attempts)
+	}
+	recoveredTask, _ := tasks.Get(context.Background(), value.ID)
+	if recoveredTask.WorkerID != nil || attempts[0].WorkerID == nil || *attempts[0].WorkerID != workerID {
+		t.Fatalf("recovery ownership cleanup = task %#v, attempts %#v", recoveredTask, attempts)
+	}
+}
+
+func TestAbandonedFinalFailureClearsTaskOwnership(t *testing.T) {
+	value := testTask("abandoned-final")
+	value.MaxRetries = 0
+	tasks := newMemoryStore(value)
+	workerID := "offline-final-owner"
+	tasks.workers[workerID] = store.WorkerRecord{ID: workerID, Status: store.WorkerActive}
+	if _, claimed, err := tasks.Claim(context.Background(), value.ID, workerID); err != nil || !claimed {
+		t.Fatalf("Claim() = %v, %v", claimed, err)
+	}
+	tasks.mu.Lock()
+	worker := tasks.workers[workerID]
+	worker.Status = store.WorkerOffline
+	tasks.workers[workerID] = worker
+	tasks.mu.Unlock()
+	if recovered, err := tasks.RecoverAbandonedTasks(context.Background(), time.Second, time.Minute, 1); err != nil || len(recovered) != 1 {
+		t.Fatalf("RecoverAbandonedTasks() = %#v, %v", recovered, err)
+	}
+	got, _ := tasks.Get(context.Background(), value.ID)
+	attempts, _ := tasks.ListTaskAttempts(context.Background(), value.ID)
+	if got.Status != task.StatusFailed || got.WorkerID != nil || len(attempts) != 1 || attempts[0].WorkerID == nil {
+		t.Fatalf("final recovery ownership = task %#v, attempts %#v", got, attempts)
 	}
 }
 

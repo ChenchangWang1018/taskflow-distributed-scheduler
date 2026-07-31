@@ -14,17 +14,18 @@ import (
 )
 
 type Worker struct {
-	store             store.Store
-	queue             queue.Queue
-	logger            *log.Logger
-	sleep             func(context.Context, time.Duration) error
-	id                string
-	name              string
-	host              string
-	limit             int
-	retryBaseDelay    time.Duration
-	retryMaxDelay     time.Duration
-	heartbeatInterval time.Duration
+	store                    store.Store
+	queue                    queue.Queue
+	logger                   *log.Logger
+	sleep                    func(context.Context, time.Duration) error
+	id                       string
+	name                     string
+	host                     string
+	limit                    int
+	retryBaseDelay           time.Duration
+	retryMaxDelay            time.Duration
+	heartbeatInterval        time.Duration
+	cancellationPollInterval time.Duration
 }
 
 func New(
@@ -35,12 +36,18 @@ func New(
 	concurrency int,
 	retryBaseDelay, retryMaxDelay time.Duration,
 	heartbeatInterval time.Duration,
+	optionalCancellationPollInterval ...time.Duration,
 ) *Worker {
+	cancellationPollInterval := 500 * time.Millisecond
+	if len(optionalCancellationPollInterval) > 0 {
+		cancellationPollInterval = optionalCancellationPollInterval[0]
+	}
 	return &Worker{
 		store: tasks, queue: tasksQueue, logger: logger,
 		id: id, name: name, host: hostname, limit: concurrency,
 		retryBaseDelay: retryBaseDelay, retryMaxDelay: retryMaxDelay,
-		heartbeatInterval: heartbeatInterval,
+		heartbeatInterval:        heartbeatInterval,
+		cancellationPollInterval: cancellationPollInterval,
 		sleep: func(ctx context.Context, duration time.Duration) error {
 			timer := time.NewTimer(duration)
 			defer timer.Stop()
@@ -161,19 +168,60 @@ func (w *Worker) Execute(ctx context.Context, id string) error {
 	w.logger.Printf("%s claimed task %s attempt %d with timeout %s", w.name, id, value.AttemptCount, timeout)
 	w.logger.Printf("%s processing task %s attempt %d", w.name, id, value.AttemptCount)
 	attemptCtx, cancelAttempt := context.WithTimeout(ctx, timeout)
+	cancellationTicker := time.NewTicker(w.cancellationPollInterval)
+	defer cancellationTicker.Stop()
 	result := make(chan error, 1)
 	go func() {
 		result <- task.Execute(attemptCtx, value, w.sleep)
 	}()
 	timedOut := false
-	select {
-	case err = <-result:
-		timedOut = errors.Is(attemptCtx.Err(), context.DeadlineExceeded)
-	case <-attemptCtx.Done():
-		err = attemptCtx.Err()
-		timedOut = errors.Is(err, context.DeadlineExceeded)
+	explicitlyCancelled := false
+
+waitForAttempt:
+	for {
+		select {
+		case err = <-result:
+			timedOut = errors.Is(attemptCtx.Err(), context.DeadlineExceeded)
+			break waitForAttempt
+		case <-attemptCtx.Done():
+			err = attemptCtx.Err()
+			timedOut = errors.Is(err, context.DeadlineExceeded)
+			break waitForAttempt
+		case <-cancellationTicker.C:
+			requested, checkErr := w.store.IsTaskCancellationRequested(
+				attemptCtx, id, w.id, value.AttemptCount,
+			)
+			if checkErr != nil {
+				if attemptCtx.Err() == nil {
+					w.logger.Printf("%s task %s cancellation check failed: %v", w.name, id, checkErr)
+				}
+				continue
+			}
+			if requested {
+				explicitlyCancelled = true
+				err = context.Canceled
+				w.logger.Printf("%s observed cancellation for task %s attempt %d", w.name, id, value.AttemptCount)
+				break waitForAttempt
+			}
+		}
 	}
 	cancelAttempt()
+	if explicitlyCancelled {
+		message := "task cancelled by request"
+		completionCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if cancelErr := w.store.CompleteTaskCancellation(
+			completionCtx, id, w.id, value.AttemptCount, message,
+		); cancelErr != nil {
+			if errors.Is(cancelErr, store.ErrStaleCompletion) {
+				w.logger.Printf("stale cancellation rejected for task %s by worker %s", id, w.id)
+				return nil
+			}
+			return fmt.Errorf("record cancellation: %w", cancelErr)
+		}
+		w.logger.Printf("task %s attempt %d marked CANCELLED", id, value.AttemptCount)
+		return nil
+	}
 	if err != nil {
 		message := err.Error()
 		if timedOut {

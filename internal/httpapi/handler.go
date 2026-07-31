@@ -65,10 +65,42 @@ func newHandler(
 	mux.HandleFunc("GET /api/tasks", h.listTasks)
 	mux.HandleFunc("GET /api/tasks/{id}", h.getTask)
 	mux.HandleFunc("GET /api/tasks/{id}/attempts", h.listTaskAttempts)
+	mux.HandleFunc("POST /api/tasks/{id}/cancel", h.cancelTask)
 	mux.HandleFunc("GET /api/workers", h.listWorkers)
 	mux.HandleFunc("GET /api/workers/{id}", h.getWorker)
 	mux.HandleFunc("GET /api/stats", h.stats)
 	return corsMiddleware(origins, recoverMiddleware(logger, mux))
+}
+
+func (h *Handler) cancelTask(w http.ResponseWriter, r *http.Request) {
+	id := strings.ToLower(r.PathValue("id"))
+	if !validUUID(id) {
+		writeAPIError(w, http.StatusBadRequest, "INVALID_UUID", "invalid task ID", "")
+		return
+	}
+	value, result, err := h.store.RequestTaskCancellation(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeAPIError(w, http.StatusNotFound, "TASK_NOT_FOUND", "task not found", "")
+		return
+	}
+	if err != nil {
+		h.internalAPIError(w, "cancel task", err)
+		return
+	}
+	switch result {
+	case store.CancellationImmediate:
+		h.logger.Printf("task %s cancelled before execution", id)
+		writeJSON(w, http.StatusOK, value)
+	case store.CancellationRequested, store.CancellationPending:
+		if result == store.CancellationRequested {
+			h.logger.Printf("task %s cancellation requested", id)
+		}
+		writeJSON(w, http.StatusAccepted, value)
+	case store.CancellationTerminal:
+		writeAPIError(w, http.StatusConflict, "TASK_NOT_CANCELLABLE", "task is already in a terminal state", "")
+	default:
+		h.internalAPIError(w, "cancel task", errors.New("unknown cancellation result"))
+	}
 }
 
 type taskAttemptsResponse struct {

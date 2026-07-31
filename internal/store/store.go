@@ -50,6 +50,7 @@ type TaskStats struct {
 	Retrying  int `json:"retrying"`
 	Succeeded int `json:"succeeded"`
 	Failed    int `json:"failed"`
+	Cancelled int `json:"cancelled"`
 }
 
 type WorkerStats struct {
@@ -70,6 +71,15 @@ type SystemStats struct {
 	Recent      RecentStats `json:"recent"`
 	GeneratedAt time.Time   `json:"generated_at"`
 }
+
+type CancellationResult string
+
+const (
+	CancellationImmediate CancellationResult = "IMMEDIATE"
+	CancellationRequested CancellationResult = "REQUESTED"
+	CancellationPending   CancellationResult = "PENDING"
+	CancellationTerminal  CancellationResult = "TERMINAL"
+)
 
 type RecoveredTask struct {
 	ID            string
@@ -92,6 +102,9 @@ type Store interface {
 	Complete(context.Context, string, string, task.Status, *string) error
 	Fail(context.Context, string, string, string, time.Time) (task.Status, error)
 	FailAttempt(context.Context, string, string, string, time.Time, task.AttemptStatus) (task.Status, error)
+	RequestTaskCancellation(context.Context, string) (task.Task, CancellationResult, error)
+	IsTaskCancellationRequested(context.Context, string, string, int) (bool, error)
+	CompleteTaskCancellation(context.Context, string, string, int, string) error
 	ReadyRetries(context.Context, int) ([]string, error)
 	RecoverAbandonedTasks(context.Context, time.Duration, time.Duration, int) ([]RecoveredTask, error)
 	RegisterWorker(context.Context, string, string) (WorkerRecord, error)
@@ -120,7 +133,7 @@ func (p *Postgres) Close() error { return p.db.Close() }
 
 const columns = `id::text, type, payload, status, error_message, created_at, updated_at,
 	started_at, completed_at, attempt_count, max_retries, next_attempt_at, worker_id::text,
-	timeout_seconds`
+	timeout_seconds, cancellation_requested_at`
 
 func scanTask(scanner interface{ Scan(...any) error }) (task.Task, error) {
 	var value task.Task
@@ -128,7 +141,7 @@ func scanTask(scanner interface{ Scan(...any) error }) (task.Task, error) {
 	err := scanner.Scan(&value.ID, &value.Type, &value.Payload, &status, &value.ErrorMessage,
 		&value.CreatedAt, &value.UpdatedAt, &value.StartedAt, &value.CompletedAt,
 		&value.AttemptCount, &value.MaxRetries, &value.NextAttemptAt, &value.WorkerID,
-		&value.TimeoutSeconds)
+		&value.TimeoutSeconds, &value.CancellationRequestedAt)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return value, ErrNotFound
@@ -280,10 +293,11 @@ func (p *Postgres) Stats(ctx context.Context) (SystemStats, error) {
 		count(*) FILTER (WHERE status = 'RETRYING'),
 		count(*) FILTER (WHERE status = 'SUCCEEDED'),
 		count(*) FILTER (WHERE status = 'FAILED'),
+		count(*) FILTER (WHERE status = 'CANCELLED'),
 		count(*) FILTER (WHERE status = 'SUCCEEDED' AND completed_at >= now() - interval '24 hours'),
 		count(*) FILTER (WHERE status = 'FAILED' AND completed_at >= now() - interval '24 hours')
 		FROM tasks`).Scan(&result.Tasks.Total, &result.Tasks.Pending, &result.Tasks.Running,
-		&result.Tasks.Retrying, &result.Tasks.Succeeded, &result.Tasks.Failed,
+		&result.Tasks.Retrying, &result.Tasks.Succeeded, &result.Tasks.Failed, &result.Tasks.Cancelled,
 		&result.Recent.SucceededLast24Hours, &result.Recent.FailedLast24Hours)
 	if err != nil {
 		return result, err
@@ -345,7 +359,7 @@ func (p *Postgres) Complete(ctx context.Context, id, workerID string, status tas
 		RETURNING attempt.task_id
 	), completed_task AS (
 		UPDATE tasks AS task SET status = $2, error_message = $3,
-			completed_at = now(), next_attempt_at = NULL, updated_at = now()
+			completed_at = now(), next_attempt_at = NULL, worker_id = NULL, updated_at = now()
 		FROM closed_attempt
 		WHERE task.id = closed_attempt.task_id AND task.status = 'RUNNING' AND task.worker_id = $4
 		RETURNING task.id
@@ -391,6 +405,7 @@ func (p *Postgres) FailAttempt(
 		error_message = $2,
 		next_attempt_at = CASE WHEN attempt_count <= max_retries THEN $3::timestamptz ELSE NULL END,
 		completed_at = CASE WHEN attempt_count <= max_retries THEN NULL ELSE now() END,
+		worker_id = NULL,
 		updated_at = now()
 		FROM closed_attempt
 		WHERE task.id = closed_attempt.task_id AND task.status = 'RUNNING' AND task.worker_id = $4
@@ -404,6 +419,99 @@ func (p *Postgres) FailAttempt(
 		return "", err
 	}
 	return task.ParseStatus(status)
+}
+
+func (p *Postgres) RequestTaskCancellation(
+	ctx context.Context,
+	id string,
+) (task.Task, CancellationResult, error) {
+	var originalStatus string
+	var alreadyRequested, updated bool
+	err := p.db.QueryRowContext(ctx, `WITH candidate AS (
+		SELECT id, status, cancellation_requested_at FROM tasks WHERE id = $1 FOR UPDATE
+	), updated AS (
+		UPDATE tasks AS task SET
+			status = CASE WHEN candidate.status IN ('PENDING', 'RETRYING') THEN 'CANCELLED' ELSE task.status END,
+			cancellation_requested_at = coalesce(task.cancellation_requested_at, now()),
+			next_attempt_at = CASE WHEN candidate.status IN ('PENDING', 'RETRYING') THEN NULL ELSE task.next_attempt_at END,
+			worker_id = CASE WHEN candidate.status IN ('PENDING', 'RETRYING') THEN NULL ELSE task.worker_id END,
+			completed_at = CASE WHEN candidate.status IN ('PENDING', 'RETRYING') THEN now() ELSE task.completed_at END,
+			error_message = CASE WHEN candidate.status IN ('PENDING', 'RETRYING') THEN 'task cancelled by request' ELSE task.error_message END,
+			updated_at = now()
+		FROM candidate
+		WHERE task.id = candidate.id AND candidate.status IN ('PENDING', 'RETRYING', 'RUNNING')
+		RETURNING task.id
+	)
+	SELECT candidate.status, candidate.cancellation_requested_at IS NOT NULL,
+		EXISTS (SELECT 1 FROM updated) FROM candidate`, id).Scan(
+		&originalStatus, &alreadyRequested, &updated)
+	if errors.Is(err, sql.ErrNoRows) {
+		return task.Task{}, "", ErrNotFound
+	}
+	if err != nil {
+		return task.Task{}, "", err
+	}
+	value, err := p.Get(ctx, id)
+	if err != nil {
+		return task.Task{}, "", err
+	}
+	if !updated {
+		return value, CancellationTerminal, nil
+	}
+	if originalStatus == string(task.StatusRunning) {
+		if alreadyRequested {
+			return value, CancellationPending, nil
+		}
+		return value, CancellationRequested, nil
+	}
+	return value, CancellationImmediate, nil
+}
+
+func (p *Postgres) IsTaskCancellationRequested(
+	ctx context.Context,
+	id, workerID string,
+	attemptNumber int,
+) (bool, error) {
+	var requested bool
+	err := p.db.QueryRowContext(ctx, `SELECT cancellation_requested_at IS NOT NULL
+		FROM tasks WHERE id = $1 AND status = 'RUNNING' AND worker_id = $2
+		AND attempt_count = $3`, id, workerID, attemptNumber).Scan(&requested)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return requested, err
+}
+
+func (p *Postgres) CompleteTaskCancellation(
+	ctx context.Context,
+	id, workerID string,
+	attemptNumber int,
+	message string,
+) error {
+	var updatedID string
+	err := p.db.QueryRowContext(ctx, `WITH cancelled_attempt AS (
+		UPDATE task_attempts AS attempt SET status = 'CANCELLED', error_message = $4,
+			completed_at = now(), updated_at = now()
+		FROM tasks AS task
+		WHERE attempt.task_id = task.id AND task.id = $1
+		  AND attempt.attempt_number = $3 AND task.attempt_count = $3
+		  AND attempt.worker_id = $2 AND attempt.status = 'RUNNING'
+		  AND task.status = 'RUNNING' AND task.worker_id = $2
+		  AND task.cancellation_requested_at IS NOT NULL
+		RETURNING attempt.task_id
+	), cancelled_task AS (
+		UPDATE tasks AS task SET status = 'CANCELLED', error_message = $4,
+			completed_at = now(), next_attempt_at = NULL, worker_id = NULL, updated_at = now()
+		FROM cancelled_attempt
+		WHERE task.id = cancelled_attempt.task_id AND task.status = 'RUNNING'
+		  AND task.worker_id = $2 AND task.attempt_count = $3
+		RETURNING task.id
+	)
+	SELECT id::text FROM cancelled_task`, id, workerID, attemptNumber, message).Scan(&updatedID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrStaleCompletion
+	}
+	return err
 }
 
 func (p *Postgres) ListTaskAttempts(ctx context.Context, taskID string) ([]task.Attempt, error) {
@@ -517,7 +625,7 @@ func (p *Postgres) ReadyRetries(ctx context.Context, limit int) ([]string, error
 			FOR UPDATE SKIP LOCKED
 		)
 		UPDATE tasks AS task
-		SET status = 'PENDING', next_attempt_at = NULL, updated_at = now()
+		SET status = 'PENDING', next_attempt_at = NULL, worker_id = NULL, updated_at = now()
 		FROM ready
 		WHERE task.id = ready.id AND task.status = 'RETRYING'
 		RETURNING task.id::text`, limit)
