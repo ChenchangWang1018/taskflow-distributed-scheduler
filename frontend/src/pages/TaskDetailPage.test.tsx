@@ -38,6 +38,12 @@ describe('TaskDetailPage', () => {
     expect(screen.getByRole('link', { name: /22222222/ })).toHaveAttribute('href', `/workers/${workerId}`)
   })
 
+  it('announces successful creation after navigation from the form', () => {
+    render(<MemoryRouter initialEntries={[{ pathname: `/tasks/${task.id}`, state: { from: '/tasks', toast: 'Task created successfully.' } }]}><Routes><Route path="/tasks/:taskId" element={<TaskDetailPage />} /></Routes></MemoryRouter>)
+    expect(screen.getByText('Task created successfully.')).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Back to tasks' })).toHaveAttribute('href', '/tasks')
+  })
+
   it('disables cancellation for terminal tasks', () => {
     ;(useTask as Mock).mockReturnValue(taskQuery({ ...task, status: 'SUCCEEDED', completed_at: '2026-01-01T00:00:02Z' }))
     renderPage()

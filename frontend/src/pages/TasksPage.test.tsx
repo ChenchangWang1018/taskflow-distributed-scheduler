@@ -24,6 +24,7 @@ describe('TasksPage', () => {
     expect(screen.getAllByText('Sleep').length).toBeGreaterThan(0)
     expect(screen.getAllByText('CANCELLED').length).toBeGreaterThan(0)
     expect(screen.getByRole('link', { name: /sleep/i })).toHaveAttribute('href', `/tasks/${task.id}`)
+    expect(screen.getByRole('link', { name: 'Create Task' })).toHaveAttribute('href', '/tasks/new')
   })
 
   it('updates status filters and resets pagination in the query', async () => {

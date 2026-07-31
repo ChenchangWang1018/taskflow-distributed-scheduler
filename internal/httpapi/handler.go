@@ -181,8 +181,8 @@ func (h *Handler) createTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := h.queue.Push(r.Context(), created.ID); err != nil {
-		// The database row remains PENDING so that a later recovery mechanism can
-		// safely enqueue it; Phase 1 intentionally does not implement that recovery.
+		// The database row remains PENDING. Queue-enqueue reconciliation is not
+		// implemented, so operators must investigate this logged failure.
 		h.internalError(w, "enqueue task", err)
 		return
 	}

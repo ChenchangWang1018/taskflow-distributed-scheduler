@@ -1,4 +1,11 @@
 .git
 .env
+frontend/.env
+frontend/node_modules
+frontend/dist
+frontend/coverage
+*.log
+coverage
+tmp
 bin
 *.log

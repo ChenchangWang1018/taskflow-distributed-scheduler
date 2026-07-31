@@ -1,6 +1,6 @@
 import { ArrowLeft, Clipboard, LoaderCircle, RefreshCw, XCircle } from 'lucide-react'
-import { useCallback, useState } from 'react'
-import { Link, useLocation, useParams } from 'react-router-dom'
+import { useCallback, useEffect, useState } from 'react'
+import { Link, useLocation, useNavigate, useParams } from 'react-router-dom'
 
 import { ApiError } from '../api/client'
 import { useCancelTask, useTask, useTaskAttempts } from '../api/tasks'
@@ -18,7 +18,9 @@ import { isTaskCancellable, shortenUUID } from '../lib/tasks'
 export function TaskDetailPage() {
   const { taskId = '' } = useParams()
   const location = useLocation()
-  const backTo = (location.state as { from?: string } | null)?.from ?? '/tasks'
+  const navigate = useNavigate()
+  const navigationState = location.state as { from?: string; toast?: string } | null
+  const backTo = navigationState?.from ?? '/tasks'
   const backLabel = backTo.startsWith('/workers/') ? 'Back to worker' : 'Back to tasks'
   const taskQuery = useTask(taskId)
   const task = taskQuery.data
@@ -26,8 +28,13 @@ export function TaskDetailPage() {
   const attemptsQuery = useTaskAttempts(taskId, active)
   const cancel = useCancelTask(taskId)
   const [dialog, setDialog] = useState(false)
-  const [toast, setToast] = useState<ToastMessage | null>(null)
+  const [toast, setToast] = useState<ToastMessage | null>(navigationState?.toast ? { tone: 'success', text: navigationState.toast } : null)
   const closeToast = useCallback(() => setToast(null), [])
+
+  useEffect(() => {
+    if (!navigationState?.toast) return
+    navigate(location.pathname, { replace: true, state: { from: navigationState.from } })
+  }, [location.pathname, navigate, navigationState?.from, navigationState?.toast])
 
   const copy = async (value: string, label: string) => {
     try { await navigator.clipboard.writeText(value); setToast({ tone: 'success', text: `${label} copied.` }) }

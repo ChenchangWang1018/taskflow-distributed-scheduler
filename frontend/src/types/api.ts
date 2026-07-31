@@ -2,6 +2,14 @@ export type TaskStatus = 'PENDING' | 'RUNNING' | 'RETRYING' | 'SUCCEEDED' | 'FAI
 export type WorkerStatus = 'ACTIVE' | 'STOPPED' | 'OFFLINE'
 export type AttemptStatus = 'RUNNING' | 'SUCCEEDED' | 'FAILED' | 'TIMED_OUT' | 'ABANDONED' | 'CANCELLED'
 export type Status = TaskStatus | WorkerStatus | AttemptStatus
+export type BuiltInTaskType = 'sleep' | 'flaky' | 'always_fail'
+
+export interface CreateTaskRequest {
+  type: BuiltInTaskType
+  payload: Record<string, unknown>
+  max_retries: number
+  timeout_seconds: number
+}
 
 export interface SystemStatsResponse {
   tasks: { total: number; pending: number; running: number; retrying: number; succeeded: number; failed: number; cancelled: number }

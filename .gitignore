@@ -1,4 +1,13 @@
 .env
+.env.local
+.env.*.local
 bin/
+coverage/
+*.coverprofile
+*.out
+*.test
 *.log
 .DS_Store
+.idea/
+.vscode/
+tmp/

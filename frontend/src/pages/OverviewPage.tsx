@@ -1,6 +1,7 @@
-import { Activity, Layers3, RefreshCw, Server, ShieldCheck } from 'lucide-react'
+import { Activity, Layers3, Plus, RefreshCw, Server, ShieldCheck } from 'lucide-react'
 import { motion, useReducedMotion } from 'framer-motion'
 import { useMemo } from 'react'
+import { Link } from 'react-router-dom'
 
 import { useRecentTasks } from '../api/tasks'
 import { useSystemStats } from '../api/stats'
@@ -60,9 +61,12 @@ export function OverviewPage() {
           <h2 className="text-2xl font-semibold tracking-tight sm:text-3xl">Distributed operations, at a glance.</h2>
           <p className="mt-2 max-w-2xl text-sm text-[var(--text-muted)]">Current task load, lifecycle state, and worker capacity from TaskFlow’s source of truth.</p>
         </div>
-        <div className="lg:text-right">
+        <div className="flex flex-wrap items-center gap-4 lg:flex-col lg:items-end lg:text-right">
+          <Link to="/tasks/new" className="inline-flex items-center gap-2 rounded-lg border border-[var(--accent)]/35 bg-[var(--accent-soft)] px-3 py-2 text-xs font-medium text-[var(--text)] transition hover:border-[var(--accent)]"><Plus className="size-3.5" aria-hidden />Create Task</Link>
+          <div>
           <p className="text-sm font-medium">{health.title}</p>
           <p className="mt-1 text-xs text-[var(--text-muted)]" title={formatDateTime(stats.generated_at)}>Generated {formatDateTime(stats.generated_at)}</p>
+          </div>
         </div>
       </section>
 

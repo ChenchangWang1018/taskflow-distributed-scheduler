@@ -1,6 +1,6 @@
 import { keepPreviousData, queryOptions, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 
-import type { CancelTaskResult, Task, TaskAttemptsResponse, TaskListResponse, TaskStatus } from '../types/api'
+import type { CancelTaskResult, CreateTaskRequest, Task, TaskAttemptsResponse, TaskListResponse, TaskStatus } from '../types/api'
 import { apiFetch, apiFetchResponse } from './client'
 
 export type TaskSort = 'created_at' | 'updated_at' | 'started_at' | 'completed_at' | 'status' | 'type'
@@ -49,6 +49,28 @@ export function useTasks(params: TaskListParams) { return useQuery(tasksQueryOpt
 export function useRecentTasks() { return useQuery(recentTasksQueryOptions) }
 export function useTask(id: string) { return useQuery(taskDetailQueryOptions(id)) }
 export function useTaskAttempts(id: string, active: boolean) { return useQuery(taskAttemptsQueryOptions(id, active)) }
+
+export async function createTask(request: CreateTaskRequest, signal?: AbortSignal): Promise<Task> {
+  const response = await apiFetchResponse<Task>('/api/tasks', {
+    method: 'POST', signal, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(request),
+  })
+  return response.data
+}
+
+export function useCreateTask() {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: (request: CreateTaskRequest) => createTask(request),
+    onSuccess: async (created) => {
+      client.setQueryData(taskKeys.detail(created.id), created)
+      await Promise.all([
+        client.invalidateQueries({ queryKey: taskKeys.lists() }),
+        client.invalidateQueries({ queryKey: ['tasks', 'recent'] }),
+        client.invalidateQueries({ queryKey: ['system-stats'] }),
+      ])
+    },
+  })
+}
 
 export function useCancelTask(id: string) {
   const client = useQueryClient()

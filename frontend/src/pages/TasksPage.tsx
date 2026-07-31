@@ -1,4 +1,4 @@
-import { ChevronLeft, ChevronRight, FilterX, RefreshCw } from 'lucide-react'
+import { ChevronLeft, ChevronRight, FilterX, Plus, RefreshCw } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 
@@ -61,7 +61,7 @@ export function TasksPage() {
 
   if (query.isError && !data) return <ErrorState error={query.error} retry={() => void query.refetch()} />
   return <div className="space-y-6">
-    <header className="flex flex-col justify-between gap-3 sm:flex-row sm:items-end"><div><p className="text-xs font-semibold uppercase tracking-[.18em] text-[var(--accent)]">Task explorer</p><h2 className="mt-2 text-2xl font-semibold tracking-tight sm:text-3xl">Tasks</h2><p className="mt-2 text-sm text-[var(--text-muted)]">Browse persisted work, execution state, and retry usage.</p></div><div className="flex items-center gap-2 text-xs text-[var(--text-muted)]"><RefreshCw className={`size-3 ${query.isFetching ? 'animate-spin motion-reduce:animate-none' : ''}`} aria-hidden /><span aria-live="polite">{query.isFetching ? 'Refreshing' : `${total} results`}</span></div></header>
+    <header className="flex flex-col justify-between gap-4 sm:flex-row sm:items-end"><div><p className="text-xs font-semibold uppercase tracking-[.18em] text-[var(--accent)]">Task explorer</p><h2 className="mt-2 text-2xl font-semibold tracking-tight sm:text-3xl">Tasks</h2><p className="mt-2 text-sm text-[var(--text-muted)]">Browse persisted work, execution state, and retry usage.</p></div><div className="flex flex-wrap items-center gap-3"><span className="flex items-center gap-2 text-xs text-[var(--text-muted)]"><RefreshCw className={`size-3 ${query.isFetching ? 'animate-spin motion-reduce:animate-none' : ''}`} aria-hidden /><span aria-live="polite">{query.isFetching ? 'Refreshing' : `${total} results`}</span></span><Link to="/tasks/new" className="inline-flex items-center justify-center gap-2 rounded-lg border border-[var(--accent)]/50 bg-[var(--accent)]/15 px-3 py-2 text-sm font-medium text-white shadow-[var(--glow)] transition hover:bg-[var(--accent)]/25"><Plus className="size-4" aria-hidden />Create Task</Link></div></header>
     {invalid && <p role="status" className="rounded-lg border border-amber-400/20 bg-amber-400/[.06] px-4 py-3 text-xs text-amber-100">Some URL filters were invalid and safe defaults are being used.</p>}
     {query.isError && data && <p role="status" className="rounded-lg border border-amber-400/20 bg-amber-400/[.06] px-4 py-3 text-xs text-amber-100">The latest refresh failed. Existing task rows are retained while polling reconnects.</p>}
     <section aria-label="Task filters" className="grid gap-3 rounded-xl border border-[var(--border)] bg-[var(--panel)] p-4 sm:grid-cols-2 xl:grid-cols-[1fr_1.2fr_1fr_.8fr_.7fr_auto]">
