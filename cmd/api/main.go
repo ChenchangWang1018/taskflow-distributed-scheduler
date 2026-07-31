@@ -36,7 +36,7 @@ func main() {
 	}
 	server := &http.Server{
 		Addr:              ":" + cfg.APIPort,
-		Handler:           httpapi.NewHandler(tasks, tasksQueue, logger),
+		Handler:           httpapi.NewHandler(tasks, tasksQueue, logger, int(cfg.TaskDefaultTimeout/time.Second)),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      10 * time.Second,

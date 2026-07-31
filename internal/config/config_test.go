@@ -28,6 +28,22 @@ func TestHeartbeatDefaults(t *testing.T) {
 	if cfg.RecoveryPollInterval != 5*time.Second {
 		t.Fatalf("recovery poll interval = %s, want 5s", cfg.RecoveryPollInterval)
 	}
+	if cfg.TaskDefaultTimeout != 60*time.Second {
+		t.Fatalf("task default timeout = %s, want 60s", cfg.TaskDefaultTimeout)
+	}
+}
+
+func TestTaskDefaultTimeoutValidation(t *testing.T) {
+	for _, value := range []string{"0", "3601", "not-a-number"} {
+		t.Run(value, func(t *testing.T) {
+			t.Setenv("DATABASE_URL", "postgres://example")
+			t.Setenv("TASK_DEFAULT_TIMEOUT_SECONDS", value)
+			_, err := Load()
+			if err == nil || !strings.Contains(err.Error(), "TASK_DEFAULT_TIMEOUT_SECONDS") {
+				t.Fatalf("Load() error = %v", err)
+			}
+		})
+	}
 }
 
 func TestRecoveryPollIntervalValidation(t *testing.T) {

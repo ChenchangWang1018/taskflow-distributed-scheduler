@@ -75,14 +75,16 @@ func Open(ctx context.Context, url string) (*Postgres, error) {
 func (p *Postgres) Close() error { return p.db.Close() }
 
 const columns = `id::text, type, payload, status, error_message, created_at, updated_at,
-	started_at, completed_at, attempt_count, max_retries, next_attempt_at, worker_id::text`
+	started_at, completed_at, attempt_count, max_retries, next_attempt_at, worker_id::text,
+	timeout_seconds`
 
 func scanTask(scanner interface{ Scan(...any) error }) (task.Task, error) {
 	var value task.Task
 	var status string
 	err := scanner.Scan(&value.ID, &value.Type, &value.Payload, &status, &value.ErrorMessage,
 		&value.CreatedAt, &value.UpdatedAt, &value.StartedAt, &value.CompletedAt,
-		&value.AttemptCount, &value.MaxRetries, &value.NextAttemptAt, &value.WorkerID)
+		&value.AttemptCount, &value.MaxRetries, &value.NextAttemptAt, &value.WorkerID,
+		&value.TimeoutSeconds)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return value, ErrNotFound
@@ -94,9 +96,11 @@ func scanTask(scanner interface{ Scan(...any) error }) (task.Task, error) {
 }
 
 func (p *Postgres) Create(ctx context.Context, value task.Task) (task.Task, error) {
-	row := p.db.QueryRowContext(ctx, `INSERT INTO tasks (id, type, payload, status, max_retries)
-		VALUES ($1, $2, $3, $4, $5) RETURNING `+columns,
-		value.ID, value.Type, []byte(value.Payload), value.Status, value.MaxRetries)
+	row := p.db.QueryRowContext(ctx, `INSERT INTO tasks
+		(id, type, payload, status, max_retries, timeout_seconds)
+		VALUES ($1, $2, $3, $4, $5, $6) RETURNING `+columns,
+		value.ID, value.Type, []byte(value.Payload), value.Status, value.MaxRetries,
+		value.TimeoutSeconds)
 	return scanTask(row)
 }
 

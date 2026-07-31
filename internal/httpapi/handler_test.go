@@ -3,6 +3,7 @@ package httpapi
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"log"
 	"net/http"
@@ -115,5 +116,48 @@ func TestCreateTaskAcceptsMaxRetries(t *testing.T) {
 	}
 	if tasks.created.MaxRetries != 3 {
 		t.Fatalf("max_retries = %d, want 3", tasks.created.MaxRetries)
+	}
+}
+
+func TestCreateTaskTimeoutValidationAndDefault(t *testing.T) {
+	tests := []struct {
+		name       string
+		timeout    string
+		wantStatus int
+		wantValue  int
+	}{
+		{"omitted uses configured default", "", http.StatusCreated, 42},
+		{"minimum", `,"timeout_seconds":1`, http.StatusCreated, 1},
+		{"maximum", `,"timeout_seconds":3600`, http.StatusCreated, 3600},
+		{"zero rejected", `,"timeout_seconds":0`, http.StatusBadRequest, 0},
+		{"negative rejected", `,"timeout_seconds":-1`, http.StatusBadRequest, 0},
+		{"too large rejected", `,"timeout_seconds":3601`, http.StatusBadRequest, 0},
+		{"fractional rejected", `,"timeout_seconds":1.5`, http.StatusBadRequest, 0},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			tasks := &fakeStore{}
+			handler := NewHandler(tasks, &fakeQueue{}, log.New(io.Discard, "", 0), 42)
+			body := bytes.NewBufferString(
+				`{"type":"sleep","payload":{"duration_seconds":1}` + test.timeout + `}`,
+			)
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/tasks", body))
+			if response.Code != test.wantStatus {
+				t.Fatalf("status = %d, want %d; body=%s", response.Code, test.wantStatus, response.Body.String())
+			}
+			if test.wantStatus == http.StatusCreated {
+				if tasks.created.TimeoutSeconds != test.wantValue {
+					t.Fatalf("stored timeout = %d, want %d", tasks.created.TimeoutSeconds, test.wantValue)
+				}
+				var responseTask task.Task
+				if err := json.Unmarshal(response.Body.Bytes(), &responseTask); err != nil {
+					t.Fatal(err)
+				}
+				if responseTask.TimeoutSeconds != test.wantValue {
+					t.Fatalf("response timeout = %d, want %d", responseTask.TimeoutSeconds, test.wantValue)
+				}
+			}
+		})
 	}
 }

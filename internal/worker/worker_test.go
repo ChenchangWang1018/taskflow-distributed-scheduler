@@ -292,10 +292,11 @@ func (q *channelQueue) Pop(ctx context.Context) (string, error) {
 
 func testTask(id string) task.Task {
 	return task.Task{
-		ID:      id,
-		Type:    "sleep",
-		Payload: json.RawMessage(`{"duration_seconds":1}`),
-		Status:  task.StatusPending,
+		ID:             id,
+		Type:           "sleep",
+		Payload:        json.RawMessage(`{"duration_seconds":1}`),
+		Status:         task.StatusPending,
+		TimeoutSeconds: task.DefaultTimeoutSeconds,
 	}
 }
 
@@ -742,5 +743,172 @@ func TestWorkerConcurrencyLimit(t *testing.T) {
 	}
 	if maximum != 2 {
 		t.Fatalf("maximum concurrency = %d, want 2", maximum)
+	}
+}
+
+func TestTimeoutUsesRetrySemanticsWithoutIncrementingAttempt(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		maxRetries int
+		wantStatus task.Status
+	}{
+		{"retry remains", 1, task.StatusRetrying},
+		{"retries exhausted", 0, task.StatusFailed},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			value := testTask("timeout-task")
+			value.MaxRetries = test.maxRetries
+			value.TimeoutSeconds = 1
+			tasks := newMemoryStore(value)
+			worker := newTestWorker(tasks, &channelQueue{ids: make(chan string)}, "timeout-worker", 1)
+			worker.sleep = func(ctx context.Context, _ time.Duration) error {
+				<-ctx.Done()
+				return ctx.Err()
+			}
+
+			if err := worker.Execute(context.Background(), value.ID); err != nil {
+				t.Fatal(err)
+			}
+			got, err := tasks.Get(context.Background(), value.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Status != test.wantStatus || got.AttemptCount != 1 {
+				t.Fatalf("timeout state = %#v, want status %s and attempt 1", got, test.wantStatus)
+			}
+			if got.ErrorMessage == nil || !strings.Contains(*got.ErrorMessage, "timed out after 1s") {
+				t.Fatalf("timeout error was not stored: %#v", got.ErrorMessage)
+			}
+			if test.wantStatus == task.StatusRetrying && got.NextAttemptAt == nil {
+				t.Fatal("retrying timeout has no next_attempt_at")
+			}
+		})
+	}
+}
+
+func TestWorkerRemainsHealthyAndConsumesAfterTimeout(t *testing.T) {
+	timedOut := testTask("times-out")
+	timedOut.TimeoutSeconds = 1
+	normal := testTask("normal")
+	tasks := newMemoryStore(timedOut, normal)
+	tasksQueue := &channelQueue{ids: make(chan string, 2)}
+	tasksQueue.ids <- timedOut.ID
+	tasksQueue.ids <- normal.ID
+	worker := New(
+		tasks,
+		tasksQueue,
+		log.New(io.Discard, "", 0),
+		"healthy-worker",
+		"worker-healthy",
+		"test-host",
+		1,
+		time.Second,
+		time.Minute,
+		10*time.Millisecond,
+	)
+	var calls int
+	var callsMu sync.Mutex
+	worker.sleep = func(ctx context.Context, _ time.Duration) error {
+		callsMu.Lock()
+		calls++
+		call := calls
+		callsMu.Unlock()
+		if call == 1 {
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		return nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- worker.Run(ctx) }()
+	<-tasks.registered
+
+	select {
+	case id := <-tasks.completed:
+		if id != normal.ID {
+			t.Fatalf("completed task = %q, want %q", id, normal.ID)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker did not consume a normal task after timeout")
+	}
+	select {
+	case <-tasks.heartbeats:
+	case <-time.After(time.Second):
+		t.Fatal("heartbeat did not continue after task timeout")
+	}
+	tasks.mu.Lock()
+	workerStatus := tasks.workers["healthy-worker"].Status
+	timeoutState := tasks.tasks[timedOut.ID]
+	tasks.mu.Unlock()
+	if workerStatus != store.WorkerActive {
+		t.Fatalf("worker status = %s, want ACTIVE", workerStatus)
+	}
+	if timeoutState.Status != task.StatusFailed {
+		t.Fatalf("timed-out task status = %s, want FAILED", timeoutState.Status)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLateExecutionResultCannotOverwriteTimeout(t *testing.T) {
+	value := testTask("late-result")
+	value.TimeoutSeconds = 1
+	tasks := newMemoryStore(value)
+	worker := newTestWorker(tasks, &channelQueue{ids: make(chan string)}, "late-worker", 1)
+	returnLate := make(chan struct{})
+	worker.sleep = func(context.Context, time.Duration) error {
+		<-returnLate
+		return nil
+	}
+	done := make(chan error, 1)
+	go func() { done <- worker.Execute(context.Background(), value.ID) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker kept waiting for non-cooperative execution after timeout")
+	}
+	close(returnLate)
+	time.Sleep(20 * time.Millisecond)
+	got, _ := tasks.Get(context.Background(), value.ID)
+	if got.Status != task.StatusFailed || got.AttemptCount != 1 {
+		t.Fatalf("late success overwrote timeout state: %#v", got)
+	}
+}
+
+func TestTimeoutAndRecoveryOnlyOneTransitionWins(t *testing.T) {
+	workerID := "race-worker"
+	value := testTask("race-task")
+	value.Status = task.StatusRunning
+	value.AttemptCount = 1
+	value.MaxRetries = 1
+	value.WorkerID = &workerID
+	tasks := newMemoryStore(value)
+	tasks.workers[workerID] = store.WorkerRecord{ID: workerID, Status: store.WorkerOffline}
+
+	var recovered []store.RecoveredTask
+	var failErr error
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		recovered, _ = tasks.RecoverAbandonedTasks(context.Background(), time.Second, time.Minute, 1)
+	}()
+	go func() {
+		defer wg.Done()
+		_, failErr = tasks.Fail(context.Background(), value.ID, workerID, "timed out", time.Now().Add(time.Second))
+	}()
+	wg.Wait()
+	if len(recovered) != 1 || !errors.Is(failErr, store.ErrStaleCompletion) {
+		t.Fatalf("recovery = %#v, timeout error = %v; want recovery only", recovered, failErr)
+	}
+	got, _ := tasks.Get(context.Background(), value.ID)
+	if got.AttemptCount != 1 || got.Status != task.StatusRetrying {
+		t.Fatalf("race changed retry accounting: %#v", got)
 	}
 }

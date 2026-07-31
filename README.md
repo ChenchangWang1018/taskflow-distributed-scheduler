@@ -4,7 +4,7 @@
 
 TaskFlow is a distributed asynchronous task execution system built with Go, PostgreSQL, and Redis. It separates task submission from execution, distributes queued work across independent worker processes, and prevents duplicate execution through atomic PostgreSQL task claiming.
 
-The current implementation covers Phase 1, Phase 2, Phase 3A retries, Phase 3B worker liveness detection, and Phase 3C-1 abandoned-task recovery. It is an educational portfolio project, not a production-ready or fully fault-tolerant task platform.
+The current implementation covers Phase 1, Phase 2, Phase 3A retries, Phase 3B worker liveness detection, Phase 3C-1 abandoned-task recovery, and Phase 3C-2 per-attempt execution timeouts. It is an educational portfolio project, not a production-ready or fully fault-tolerant task platform.
 
 ## Current features
 
@@ -29,6 +29,9 @@ The current implementation covers Phase 1, Phase 2, Phase 3A retries, Phase 3B w
 - Atomic recovery of `RUNNING` tasks owned by `OFFLINE` workers
 - Stale completion protection through worker ownership checks
 - Independent recovery service that integrates with the retry scheduler
+- Configurable per-attempt task timeouts with context-aware built-in tasks
+- Timeout retry integration and stale late-result protection
+- Healthy workers continue consuming after an individual task timeout
 - Docker Compose local deployment
 - Automated Go tests, race detection, and vet verification
 
@@ -39,11 +42,15 @@ TaskFlow currently supports three task types:
   "type": "sleep",
   "payload": {
     "duration_seconds": 5
-  }
+  },
+  "max_retries": 2,
+  "timeout_seconds": 3
 }
 ```
 
-`duration_seconds` must be an integer from 1 to 30. The implemented task lifecycle is:
+`duration_seconds` must be an integer from 1 to 30. `timeout_seconds` is optional and must be an integer from 1 to 3600 when supplied. Omission uses `TASK_DEFAULT_TIMEOUT_SECONDS`, which defaults to 60. Zero is rejected rather than having an ambiguous “disabled” meaning.
+
+The timeout applies independently to every attempt, not to the task's lifetime across retries. The implemented task lifecycle is:
 
 ```text
 PENDING -> RUNNING -----------------------> SUCCEEDED
@@ -97,6 +104,10 @@ Only one worker or goroutine can receive a row from this update, and the claimin
 Each worker reserves a local execution slot before removing another ID from Redis. `WORKER_CONCURRENCY` controls the maximum number of tasks that one worker process can execute simultaneously.
 
 When execution fails, the worker stores the error and either moves the task to `RETRYING` with a future `next_attempt_at`, or to `FAILED` if no retry remains. The scheduler polls for eligible retries, atomically moves them from `RETRYING` to `PENDING`, and then re-enqueues their IDs. `FOR UPDATE SKIP LOCKED` prevents multiple scheduler processes from selecting the same retry.
+
+Each claimed attempt runs with a context deadline derived from the task's persisted `timeout_seconds`. The built-in `sleep`, `flaky`, and `always_fail` delays cooperatively stop on cancellation. At the deadline the worker stops waiting, records `task execution timed out after <duration>`, and uses the same ownership-guarded retry transition as an ordinary failure. Timeout handling does not increment `attempt_count`; only the next atomic claim does. A timeout releases the worker's execution slot and does not stop its heartbeat or other execution slots.
+
+Completion and failure writes require the task to remain `RUNNING`, retain the same `worker_id`, and have an `ACTIVE` owner. Consequently a late result cannot overwrite a timeout, recovery, retry, or reassignment. This is stale-result protection, not exactly-once execution.
 
 Backoff is calculated from the attempt that just failed:
 
@@ -193,7 +204,7 @@ Create a task:
 ```bash
 curl -i -X POST http://localhost:8080/api/tasks \
   -H 'Content-Type: application/json' \
-  -d '{"type":"sleep","payload":{"duration_seconds":5}}'
+  -d '{"type":"sleep","payload":{"duration_seconds":5},"timeout_seconds":10}'
 ```
 
 The API returns `201 Created` with a UUID and an initial status of `PENDING`. Inspect that task:
@@ -234,6 +245,8 @@ curl -X POST http://localhost:8080/api/tasks \
 
 `max_retries` is optional, defaults to zero, and accepts values from 0 to 10. The deterministic development task types accept an optional duration; `flaky.fail_until_attempt` accepts values from 1 to 11.
 
+`timeout_seconds` is optional. Omission uses the finite configured default of 60 seconds; explicit values accept 1 through 3600 seconds. The value limits one attempt, so retries receive fresh deadlines.
+
 Stop the system with `Ctrl+C`, followed by:
 
 ```bash
@@ -271,11 +284,14 @@ Do not commit a real `.env` file. `.env.example` contains safe local-development
 | `WORKER_OFFLINE_THRESHOLD_SECONDS` | `15` | Age after which an `ACTIVE` worker is stale |
 | `WORKER_MONITOR_POLL_INTERVAL_SECONDS` | `5` | Worker monitor polling interval |
 | `TASK_RECOVERY_POLL_INTERVAL_SECONDS` | `5` | Abandoned-task recovery polling interval |
+| `TASK_DEFAULT_TIMEOUT_SECONDS` | `60` | Timeout used when a task request omits `timeout_seconds` |
 | `TASKFLOW_HOST_PORT` | `8080` | Host port published by Compose |
 
 `WORKER_CONCURRENCY` accepts values from 1 to 100. Docker Compose reads it from the invoking environment and resolves to `2` when it is unset.
 
 All heartbeat settings must be positive, and the offline threshold must be at least twice the heartbeat interval to reduce false positives.
+
+`TASK_DEFAULT_TIMEOUT_SECONDS` must be an integer from 1 through 3600.
 
 PostgreSQL applies the SQL files under `migrations/` only when a new Compose database volume is initialized.
 
@@ -308,6 +324,54 @@ Heartbeat and monitor tests cover timestamp advancement, active-only updates, gr
 Docker verification confirmed that healthy `last_seen` timestamps advance, SIGKILL results in `OFFLINE` after the configured threshold, and graceful SIGTERM results in `STOPPED` that the monitor does not overwrite.
 
 Phase 3C-1 verification confirmed that an abandoned attempt remains counted once, recovery moves a retryable task through `RETRYING`, the scheduler re-enqueues it after backoff, a healthy worker claims the next attempt, and the task completes successfully.
+
+Phase 3C-2 tests cover request and configuration validation, default persistence, context cancellation for every built-in task type, retry and terminal timeout transitions, attempt accounting, stored timeout errors, continued worker heartbeat and task consumption, non-cooperative late results, and the timeout-versus-recovery race.
+
+## Manual task-timeout verification
+
+Use short retry delays:
+
+```bash
+RETRY_BASE_DELAY_SECONDS=1 \
+RETRY_MAX_DELAY_SECONDS=2 \
+RETRY_POLL_INTERVAL_SECONDS=1 \
+docker compose up --build
+```
+
+Submit a task whose two permitted attempts both exceed their deadlines:
+
+```bash
+curl -X POST http://localhost:8080/api/tasks \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "type":"sleep",
+    "payload":{"duration_seconds":10},
+    "max_retries":1,
+    "timeout_seconds":2
+  }'
+```
+
+Copy the returned ID and observe `RUNNING -> RETRYING -> PENDING -> RUNNING -> FAILED`:
+
+```bash
+watch -n 1 curl -s http://localhost:8080/api/tasks/<task-id>
+docker compose logs -f worker scheduler
+```
+
+The final response has `attempt_count: 2`, a timeout error, and `timeout_seconds: 2`; the test finishes much sooner than two complete 10-second sleeps.
+
+Then prove the worker remains healthy:
+
+```bash
+curl -X POST http://localhost:8080/api/tasks \
+  -H 'Content-Type: application/json' \
+  -d '{"type":"sleep","payload":{"duration_seconds":1},"timeout_seconds":5}'
+
+docker compose exec postgres psql -U taskflow -d taskflow -c \
+  "SELECT id, status, last_seen FROM workers ORDER BY created_at DESC;"
+```
+
+The second task succeeds and the worker remains `ACTIVE` with advancing heartbeats.
 
 ## Manual worker-lifecycle verification
 
@@ -417,8 +481,7 @@ The expected flow is `RUNNING -> RETRYING -> PENDING -> RUNNING -> SUCCEEDED`, w
 The following features are not implemented:
 
 - Task leases
-- Task timeout handling
-- Cancellation of stuck task execution
+- User-triggered task cancellation
 - Monitoring dashboard
 - Metrics and performance benchmarking dashboard
 - Production authentication and authorization
@@ -430,6 +493,9 @@ Current implementation limitations:
 - The scheduler changes a retry to `PENDING` before enqueueing it. If that Redis push fails, the task can remain `PENDING` without queued work; reconciliation belongs to a later reliability phase.
 - Offline detection is threshold-based and does not prove that a process is permanently unavailable.
 - Recovery cannot cancel a stale process that is still executing, so external side effects must be designed for at-least-once execution.
+- Timeout cancellation is cooperative. TaskFlow stops waiting at the deadline, but arbitrary task code may ignore its context and continue running.
+- Already-issued external side effects cannot necessarily be rolled back after a timeout, cancellation, recovery, or retry.
+- TaskFlow does not provide strict exactly-once execution.
 - Only `sleep` plus the deterministic development-only `flaky` and `always_fail` task types are supported.
 
 ## Roadmap
@@ -465,7 +531,10 @@ Current implementation limitations:
 - [x] Recover `RUNNING` tasks owned by `OFFLINE` workers
 - [x] Reject stale worker completions after recovery
 - [x] Add an independent, multi-instance-safe recovery service
-- [ ] Add task timeout handling
+- [x] Add per-attempt task timeout handling
+- [x] Integrate timeouts with retries and terminal failure
+- [x] Add context-aware cancellation for built-in task types
+- [x] Reject stale late results after timeout
 
 ### Phase 4 — Monitoring
 

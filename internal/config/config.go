@@ -23,6 +23,7 @@ type Config struct {
 	OfflineThreshold     time.Duration
 	MonitorPollInterval  time.Duration
 	RecoveryPollInterval time.Duration
+	TaskDefaultTimeout   time.Duration
 }
 
 func Load() (Config, error) {
@@ -87,7 +88,20 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	cfg.RecoveryPollInterval = recoveryPollInterval
+	taskDefaultTimeout, err := boundedSeconds("TASK_DEFAULT_TIMEOUT_SECONDS", 60, 1, 3600)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.TaskDefaultTimeout = taskDefaultTimeout
 	return cfg, nil
+}
+
+func boundedSeconds(key string, fallback, minimum, maximum int) (time.Duration, error) {
+	value, err := strconv.Atoi(envOrDefault(key, strconv.Itoa(fallback)))
+	if err != nil || value < minimum || value > maximum {
+		return 0, fmt.Errorf("%s must be an integer between %d and %d", key, minimum, maximum)
+	}
+	return time.Duration(value) * time.Second, nil
 }
 
 func envOrDefault(key, fallback string) string {

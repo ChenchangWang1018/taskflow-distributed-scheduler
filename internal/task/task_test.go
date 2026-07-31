@@ -3,6 +3,7 @@ package task
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 )
@@ -125,5 +126,26 @@ func TestParseSleepPayload(t *testing.T) {
 	}
 	if value.DurationSeconds != 12 {
 		t.Fatalf("duration = %d, want 12", value.DurationSeconds)
+	}
+}
+
+func TestBuiltInTaskDelaysRespectCancellation(t *testing.T) {
+	values := []Task{
+		{Type: "sleep", Payload: json.RawMessage(`{"duration_seconds":1}`)},
+		{Type: "flaky", Payload: json.RawMessage(`{"fail_until_attempt":1,"duration_seconds":1}`), AttemptCount: 1},
+		{Type: "always_fail", Payload: json.RawMessage(`{"duration_seconds":1}`), AttemptCount: 1},
+	}
+	for _, value := range values {
+		t.Run(value.Type, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			sleep := func(ctx context.Context, _ time.Duration) error {
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			if err := Execute(ctx, value, sleep); !errors.Is(err, context.Canceled) {
+				t.Fatalf("Execute() error = %v, want context canceled", err)
+			}
+		})
 	}
 }

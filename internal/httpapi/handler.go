@@ -16,13 +16,21 @@ import (
 )
 
 type Handler struct {
-	store  store.Store
-	queue  queue.Queue
-	logger *log.Logger
+	store                 store.Store
+	queue                 queue.Queue
+	logger                *log.Logger
+	defaultTimeoutSeconds int
 }
 
-func NewHandler(tasks store.Store, tasksQueue queue.Queue, logger *log.Logger) http.Handler {
-	h := &Handler{store: tasks, queue: tasksQueue, logger: logger}
+func NewHandler(tasks store.Store, tasksQueue queue.Queue, logger *log.Logger, configuredTimeout ...int) http.Handler {
+	defaultTimeoutSeconds := task.DefaultTimeoutSeconds
+	if len(configuredTimeout) > 0 {
+		defaultTimeoutSeconds = configuredTimeout[0]
+	}
+	h := &Handler{
+		store: tasks, queue: tasksQueue, logger: logger,
+		defaultTimeoutSeconds: defaultTimeoutSeconds,
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", h.health)
 	mux.HandleFunc("POST /api/tasks", h.createTask)
@@ -56,9 +64,13 @@ func (h *Handler) createTask(w http.ResponseWriter, r *http.Request) {
 		h.internalError(w, "generate task ID", err)
 		return
 	}
+	timeoutSeconds := h.defaultTimeoutSeconds
+	if request.TimeoutSeconds != nil {
+		timeoutSeconds = *request.TimeoutSeconds
+	}
 	created, err := h.store.Create(r.Context(), task.Task{
 		ID: id, Type: request.Type, Payload: request.Payload, Status: task.StatusPending,
-		MaxRetries: request.MaxRetries,
+		MaxRetries: request.MaxRetries, TimeoutSeconds: timeoutSeconds,
 	})
 	if err != nil {
 		h.internalError(w, "create task", err)

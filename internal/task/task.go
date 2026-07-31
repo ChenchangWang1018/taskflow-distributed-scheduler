@@ -11,6 +11,10 @@ import (
 type Status string
 
 const (
+	DefaultTimeoutSeconds = 60
+	MinTimeoutSeconds     = 1
+	MaxTimeoutSeconds     = 3600
+
 	StatusPending   Status = "PENDING"
 	StatusRunning   Status = "RUNNING"
 	StatusRetrying  Status = "RETRYING"
@@ -29,25 +33,27 @@ func ParseStatus(value string) (Status, error) {
 }
 
 type Task struct {
-	ID            string          `json:"id"`
-	Type          string          `json:"type"`
-	Payload       json.RawMessage `json:"payload"`
-	Status        Status          `json:"status"`
-	ErrorMessage  *string         `json:"error_message"`
-	CreatedAt     time.Time       `json:"created_at"`
-	UpdatedAt     time.Time       `json:"updated_at"`
-	StartedAt     *time.Time      `json:"started_at"`
-	CompletedAt   *time.Time      `json:"completed_at"`
-	AttemptCount  int             `json:"attempt_count"`
-	MaxRetries    int             `json:"max_retries"`
-	NextAttemptAt *time.Time      `json:"next_attempt_at"`
-	WorkerID      *string         `json:"worker_id"`
+	ID             string          `json:"id"`
+	Type           string          `json:"type"`
+	Payload        json.RawMessage `json:"payload"`
+	Status         Status          `json:"status"`
+	ErrorMessage   *string         `json:"error_message"`
+	CreatedAt      time.Time       `json:"created_at"`
+	UpdatedAt      time.Time       `json:"updated_at"`
+	StartedAt      *time.Time      `json:"started_at"`
+	CompletedAt    *time.Time      `json:"completed_at"`
+	AttemptCount   int             `json:"attempt_count"`
+	MaxRetries     int             `json:"max_retries"`
+	NextAttemptAt  *time.Time      `json:"next_attempt_at"`
+	WorkerID       *string         `json:"worker_id"`
+	TimeoutSeconds int             `json:"timeout_seconds"`
 }
 
 type CreateRequest struct {
-	Type       string          `json:"type"`
-	Payload    json.RawMessage `json:"payload"`
-	MaxRetries int             `json:"max_retries"`
+	Type           string          `json:"type"`
+	Payload        json.RawMessage `json:"payload"`
+	MaxRetries     int             `json:"max_retries"`
+	TimeoutSeconds *int            `json:"timeout_seconds"`
 }
 
 type SleepPayload struct {
@@ -66,6 +72,9 @@ type AlwaysFailPayload struct {
 func (r CreateRequest) Validate() error {
 	if r.MaxRetries < 0 || r.MaxRetries > 10 {
 		return errors.New("max_retries must be an integer between 0 and 10")
+	}
+	if r.TimeoutSeconds != nil && (*r.TimeoutSeconds < MinTimeoutSeconds || *r.TimeoutSeconds > MaxTimeoutSeconds) {
+		return errors.New("timeout_seconds must be an integer between 1 and 3600")
 	}
 	switch r.Type {
 	case "sleep":

@@ -151,11 +151,35 @@ func (w *Worker) Execute(ctx context.Context, id string) error {
 		w.logger.Printf("%s failed to claim task %s because it was already running or completed", w.name, id)
 		return nil
 	}
-	w.logger.Printf("%s claimed task %s attempt %d", w.name, id, value.AttemptCount)
+	timeoutSeconds := value.TimeoutSeconds
+	if timeoutSeconds == 0 {
+		// Compatibility for in-memory callers and rows created before the
+		// additive timeout migration is applied.
+		timeoutSeconds = task.DefaultTimeoutSeconds
+	}
+	timeout := time.Duration(timeoutSeconds) * time.Second
+	w.logger.Printf("%s claimed task %s attempt %d with timeout %s", w.name, id, value.AttemptCount, timeout)
 	w.logger.Printf("%s processing task %s attempt %d", w.name, id, value.AttemptCount)
-	err = task.Execute(ctx, value, w.sleep)
+	attemptCtx, cancelAttempt := context.WithTimeout(ctx, timeout)
+	result := make(chan error, 1)
+	go func() {
+		result <- task.Execute(attemptCtx, value, w.sleep)
+	}()
+	timedOut := false
+	select {
+	case err = <-result:
+		timedOut = errors.Is(attemptCtx.Err(), context.DeadlineExceeded)
+	case <-attemptCtx.Done():
+		err = attemptCtx.Err()
+		timedOut = errors.Is(err, context.DeadlineExceeded)
+	}
+	cancelAttempt()
 	if err != nil {
 		message := err.Error()
+		if timedOut {
+			message = fmt.Sprintf("task execution timed out after %s", timeout)
+			w.logger.Printf("%s task %s timed out on attempt %d after %s", w.name, id, value.AttemptCount, timeout)
+		}
 		completionCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		delay := task.Backoff(value.AttemptCount, w.retryBaseDelay, w.retryMaxDelay)
@@ -170,9 +194,17 @@ func (w *Worker) Execute(ctx context.Context, id string) error {
 		}
 		w.logger.Printf("%s task %s failed on attempt %d: %v", w.name, id, value.AttemptCount, err)
 		if status == task.StatusRetrying {
-			w.logger.Printf("task %s scheduled for retry at %s", id, nextAttemptAt.Format(time.RFC3339))
+			if timedOut {
+				w.logger.Printf("task %s moved to RETRYING after timeout", id)
+			} else {
+				w.logger.Printf("task %s scheduled for retry at %s", id, nextAttemptAt.Format(time.RFC3339))
+			}
 		} else {
-			w.logger.Printf("%s task %s exhausted retries and is FAILED", w.name, id)
+			if timedOut {
+				w.logger.Printf("task %s marked FAILED after timeout because retries were exhausted", id)
+			} else {
+				w.logger.Printf("%s task %s exhausted retries and is FAILED", w.name, id)
+			}
 		}
 		return nil
 	}
