@@ -28,4 +28,9 @@ describe('apiFetch', () => {
       message: 'Unable to reach the TaskFlow API',
     })
   })
+
+  it('preserves legacy string error messages used by task detail', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({ error: 'task not found' }), { status: 404 })))
+    await expect(apiFetch('/api/tasks/missing')).rejects.toMatchObject({ status: 404, message: 'task not found' })
+  })
 })

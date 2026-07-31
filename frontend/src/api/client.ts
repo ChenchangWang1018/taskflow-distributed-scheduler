@@ -9,9 +9,9 @@ export class ApiError extends Error {
   }
 }
 
-export async function apiFetch<T>(path: string, signal?: AbortSignal): Promise<T> {
+export async function apiFetchResponse<T>(path: string, options: RequestInit = {}): Promise<{ data: T; status: number }> {
   let response: Response
-  try { response = await fetch(`${baseURL}${path}`, { signal, headers: { Accept: 'application/json' } }) }
+  try { response = await fetch(`${baseURL}${path}`, { ...options, headers: { Accept: 'application/json', ...options.headers } }) }
   catch (error) {
     if (error instanceof DOMException && error.name === 'AbortError') throw error
     throw new ApiError(0, 'API_UNREACHABLE', 'Unable to reach the TaskFlow API')
@@ -21,8 +21,13 @@ export async function apiFetch<T>(path: string, signal?: AbortSignal): Promise<T
   try { body = text ? JSON.parse(text) : null } catch { body = null }
   if (!response.ok) {
     const structured = body as StructuredError | null
-    throw new ApiError(response.status, structured?.error?.code ?? 'HTTP_ERROR', structured?.error?.message ?? `Request failed with status ${response.status}`, structured?.error?.details)
+    const error = structured?.error
+    throw new ApiError(response.status, typeof error === 'object' ? error.code ?? 'HTTP_ERROR' : 'HTTP_ERROR', typeof error === 'string' ? error : error?.message ?? `Request failed with status ${response.status}`, typeof error === 'object' ? error.details : undefined)
   }
   if (body === null) throw new ApiError(response.status, 'INVALID_RESPONSE', 'The API returned an empty or invalid response')
-  return body as T
+  return { data: body as T, status: response.status }
+}
+
+export async function apiFetch<T>(path: string, signal?: AbortSignal): Promise<T> {
+  return (await apiFetchResponse<T>(path, { signal })).data
 }

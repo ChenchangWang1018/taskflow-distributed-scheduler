@@ -4,7 +4,7 @@
 
 TaskFlow is a distributed asynchronous task execution system built with Go, PostgreSQL, and Redis. It separates task submission from execution, distributes queued work across independent worker processes, and prevents duplicate execution through atomic PostgreSQL task claiming.
 
-The current implementation covers Phase 1 through Phase 3C-2 reliability, Phase 4A–4C operational APIs, and the Phase 4D-2 enhanced Overview. It is an educational portfolio project, not a production-ready or fully fault-tolerant task platform. The frontend currently provides the application shell and a live operations Overview; the remaining operational views are not implemented yet.
+The current implementation covers Phase 1 through Phase 3C-2 reliability, Phase 4A–4C operational APIs, and Phase 4D-3 task operations. It is an educational portfolio project, not a production-ready or fully fault-tolerant task platform. The frontend provides a live Overview plus task browsing, detail, attempt history, and individual cancellation; the full worker view remains unfinished.
 
 ## Current features
 
@@ -47,6 +47,8 @@ The current implementation covers Phase 1 through Phase 3C-2 reliability, Phase 
 - Responsive React dashboard shell and design system
 - Live statistics Overview with three-second polling and backend connection state
 - Task lifecycle distribution, compact worker fleet health, recent task activity, and operational notices
+- Responsive task filtering, sorting, pagination, detail, payload inspection, and attempt timelines
+- Immediate and cooperative individual task cancellation UI
 
 TaskFlow currently supports three task types:
 
@@ -631,7 +633,7 @@ The following features are not implemented:
 
 - Task leases
 - Production authentication and authorization
-- Full task, task-detail, and worker dashboard views
+- Task creation UI, full worker dashboard views, and bulk task actions
 - Real-time WebSocket or SSE updates
 - Historical time-series metrics
 
@@ -699,7 +701,8 @@ Current implementation limitations:
 - [x] Integrate cancellation with attempt history and stale-result protection
 - [x] Establish the frontend shell, design system, routing, and stats Overview
 - [x] Enhance Overview with lifecycle, worker fleet, recent activity, and operational health
-- [ ] Build the task, task-detail, and worker dashboard views
+- [x] Build task browsing, Task Detail, attempt timeline, and cancellation controls
+- [ ] Build the full worker dashboard views
 - [ ] Add real-time updates
 - [ ] Add historical metrics and performance benchmarking
 

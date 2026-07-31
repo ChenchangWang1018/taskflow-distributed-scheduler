@@ -29,6 +29,7 @@ export function RecentTasks({ tasks, workerNames }: { tasks: Task[]; workerNames
               <motion.div key={task.id} layout={!reduced} initial={reduced ? false : { opacity: 0, y: -4 }} animate={{ opacity: 1, y: 0 }}>
                 <Link
                   to={`/tasks/${task.id}`}
+                  state={{ from: '/' }}
                   aria-label={`View ${task.type} task ${task.id}`}
                   className="grid gap-3 rounded-lg border border-[var(--border)] bg-white/[.018] p-3 transition hover:border-[var(--border-strong)] hover:bg-white/[.035] sm:grid-cols-[minmax(0,1.2fr)_auto_minmax(7rem,.7fr)_auto] sm:items-center"
                 >

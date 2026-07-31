@@ -57,10 +57,36 @@ export interface TaskListResponse {
   filters: ListFilters
 }
 
+export interface TaskAttempt {
+  id: string
+  task_id: string
+  attempt_number: number
+  worker_id: string | null
+  worker_hostname: string | null
+  timeout_seconds: number
+  status: AttemptStatus
+  started_at: string
+  completed_at: string | null
+  duration_ms: number | null
+  error_message: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface TaskAttemptsResponse {
+  items: TaskAttempt[]
+  task: { id: string; status: TaskStatus; attempt_count: number }
+}
+
+export interface CancelTaskResult {
+  task: Task
+  accepted: boolean
+}
+
 export interface WorkerListResponse {
   items: Worker[]
   pagination: Pagination
   filters: ListFilters
 }
 
-export interface StructuredError { error?: { code?: string; message?: string; details?: Record<string, string> } }
+export interface StructuredError { error?: string | { code?: string; message?: string; details?: Record<string, string> } }

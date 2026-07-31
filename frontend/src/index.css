@@ -46,6 +46,22 @@ button, a { -webkit-tap-highlight-color: transparent; }
 :focus-visible { outline: 2px solid color-mix(in srgb, var(--accent), white 20%); outline-offset: 3px; }
 ::selection { color: white; background: rgb(124 134 255 / 45%); }
 
+.dashboard-filter-select {
+  -webkit-appearance: none;
+  appearance: none;
+  color-scheme: dark;
+  background-image: none;
+}
+
+.dashboard-filter-select::-ms-expand {
+  display: none;
+}
+
+.dashboard-filter-select option {
+  color: var(--text);
+  background: var(--panel-raised);
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     scroll-behavior: auto !important;
