@@ -8,6 +8,8 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/ChenchangWang1018/taskflow-distributed-scheduler/internal/queue"
@@ -20,6 +22,7 @@ type Handler struct {
 	queue                 queue.Queue
 	logger                *log.Logger
 	defaultTimeoutSeconds int
+	allowedOrigins        map[string]struct{}
 }
 
 func NewHandler(tasks store.Store, tasksQueue queue.Queue, logger *log.Logger, configuredTimeout ...int) http.Handler {
@@ -27,16 +30,44 @@ func NewHandler(tasks store.Store, tasksQueue queue.Queue, logger *log.Logger, c
 	if len(configuredTimeout) > 0 {
 		defaultTimeoutSeconds = configuredTimeout[0]
 	}
+	return newHandler(tasks, tasksQueue, logger, defaultTimeoutSeconds, nil)
+}
+
+func NewHandlerWithConfig(
+	tasks store.Store,
+	tasksQueue queue.Queue,
+	logger *log.Logger,
+	defaultTimeoutSeconds int,
+	allowedOrigins []string,
+) http.Handler {
+	return newHandler(tasks, tasksQueue, logger, defaultTimeoutSeconds, allowedOrigins)
+}
+
+func newHandler(
+	tasks store.Store,
+	tasksQueue queue.Queue,
+	logger *log.Logger,
+	defaultTimeoutSeconds int,
+	allowedOrigins []string,
+) http.Handler {
+	origins := make(map[string]struct{}, len(allowedOrigins))
+	for _, origin := range allowedOrigins {
+		origins[origin] = struct{}{}
+	}
 	h := &Handler{
 		store: tasks, queue: tasksQueue, logger: logger,
 		defaultTimeoutSeconds: defaultTimeoutSeconds,
+		allowedOrigins:        origins,
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", h.health)
 	mux.HandleFunc("POST /api/tasks", h.createTask)
 	mux.HandleFunc("GET /api/tasks", h.listTasks)
 	mux.HandleFunc("GET /api/tasks/{id}", h.getTask)
-	return recoverMiddleware(logger, mux)
+	mux.HandleFunc("GET /api/workers", h.listWorkers)
+	mux.HandleFunc("GET /api/workers/{id}", h.getWorker)
+	mux.HandleFunc("GET /api/stats", h.stats)
+	return corsMiddleware(origins, recoverMiddleware(logger, mux))
 }
 
 func (h *Handler) health(w http.ResponseWriter, _ *http.Request) {
@@ -86,12 +117,168 @@ func (h *Handler) createTask(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) listTasks(w http.ResponseWriter, r *http.Request) {
-	values, err := h.store.List(r.Context())
-	if err != nil {
-		h.internalError(w, "list tasks", err)
+	options, queryErr := parseListOptions(r.URL.Query(), true)
+	if queryErr != nil {
+		writeAPIError(w, http.StatusBadRequest, queryErr.Code, queryErr.Message, queryErr.Parameter)
 		return
 	}
-	writeJSON(w, http.StatusOK, values)
+	values, total, err := h.store.ListTasks(r.Context(), options)
+	if err != nil {
+		h.internalAPIError(w, "list tasks", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, listResponse[task.Task]{
+		Items:      values,
+		Pagination: pagination{Limit: options.Limit, Offset: options.Offset, Total: total},
+		Filters: filters{Status: nullable(options.Status), Type: nullable(options.Type),
+			Sort: options.Sort, Order: options.Order},
+	})
+}
+
+type listResponse[T any] struct {
+	Items      []T        `json:"items"`
+	Pagination pagination `json:"pagination"`
+	Filters    filters    `json:"filters,omitempty"`
+}
+
+type pagination struct {
+	Limit  int `json:"limit"`
+	Offset int `json:"offset"`
+	Total  int `json:"total"`
+}
+
+type filters struct {
+	Status *string `json:"status"`
+	Type   *string `json:"type,omitempty"`
+	Sort   string  `json:"sort"`
+	Order  string  `json:"order"`
+}
+
+type queryError struct {
+	Code, Message, Parameter string
+}
+
+func parseListOptions(values url.Values, tasks bool) (store.ListOptions, *queryError) {
+	options := store.ListOptions{Limit: 20, Sort: "started_at", Order: "desc"}
+	if tasks {
+		options.Sort = "created_at"
+	}
+	if value := values.Get("limit"); value != "" {
+		parsed, err := strconv.Atoi(value)
+		if err != nil || parsed < 1 || parsed > 100 {
+			return options, &queryError{"INVALID_QUERY_PARAMETER", "limit must be between 1 and 100", "limit"}
+		}
+		options.Limit = parsed
+	} else if values.Has("limit") {
+		return options, &queryError{"INVALID_QUERY_PARAMETER", "limit must be between 1 and 100", "limit"}
+	}
+	if value := values.Get("offset"); value != "" {
+		parsed, err := strconv.Atoi(value)
+		if err != nil || parsed < 0 {
+			return options, &queryError{"INVALID_QUERY_PARAMETER", "offset must be a non-negative integer", "offset"}
+		}
+		options.Offset = parsed
+	} else if values.Has("offset") {
+		return options, &queryError{"INVALID_QUERY_PARAMETER", "offset must be a non-negative integer", "offset"}
+	}
+	if values.Has("status") {
+		options.Status = strings.ToUpper(strings.TrimSpace(values.Get("status")))
+		if options.Status == "" {
+			return options, &queryError{"INVALID_QUERY_PARAMETER", "status must not be empty", "status"}
+		}
+		if tasks {
+			if _, err := task.ParseStatus(options.Status); err != nil {
+				return options, &queryError{"INVALID_TASK_STATUS", "unsupported task status", "status"}
+			}
+		} else if !validWorkerStatus(options.Status) {
+			return options, &queryError{"INVALID_WORKER_STATUS", "unsupported worker status", "status"}
+		}
+	}
+	if tasks && values.Has("type") {
+		options.Type = strings.TrimSpace(values.Get("type"))
+		if options.Type == "" {
+			return options, &queryError{"INVALID_QUERY_PARAMETER", "type must not be empty", "type"}
+		}
+	}
+	if values.Has("sort") {
+		options.Sort = strings.ToLower(strings.TrimSpace(values.Get("sort")))
+	}
+	allowedSort := map[string]bool{"started_at": true, "last_seen": true, "created_at": true,
+		"status": true, "hostname": true}
+	if tasks {
+		allowedSort = map[string]bool{"created_at": true, "updated_at": true, "started_at": true,
+			"completed_at": true, "status": true, "type": true}
+	}
+	if !allowedSort[options.Sort] {
+		return options, &queryError{"INVALID_QUERY_PARAMETER", "unsupported sort field", "sort"}
+	}
+	if values.Has("order") {
+		options.Order = strings.ToLower(strings.TrimSpace(values.Get("order")))
+	}
+	if options.Order != "asc" && options.Order != "desc" {
+		return options, &queryError{"INVALID_QUERY_PARAMETER", `order must be "asc" or "desc"`, "order"}
+	}
+	return options, nil
+}
+
+func validWorkerStatus(value string) bool {
+	switch store.WorkerStatus(value) {
+	case store.WorkerActive, store.WorkerStopped, store.WorkerOffline:
+		return true
+	default:
+		return false
+	}
+}
+
+func nullable(value string) *string {
+	if value == "" {
+		return nil
+	}
+	return &value
+}
+
+func (h *Handler) listWorkers(w http.ResponseWriter, r *http.Request) {
+	options, queryErr := parseListOptions(r.URL.Query(), false)
+	if queryErr != nil {
+		writeAPIError(w, http.StatusBadRequest, queryErr.Code, queryErr.Message, queryErr.Parameter)
+		return
+	}
+	values, total, err := h.store.ListWorkers(r.Context(), options)
+	if err != nil {
+		h.internalAPIError(w, "list workers", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, listResponse[store.WorkerRecord]{
+		Items: values, Pagination: pagination{options.Limit, options.Offset, total},
+		Filters: filters{Status: nullable(options.Status), Sort: options.Sort, Order: options.Order},
+	})
+}
+
+func (h *Handler) getWorker(w http.ResponseWriter, r *http.Request) {
+	id := strings.ToLower(r.PathValue("id"))
+	if !validUUID(id) {
+		writeAPIError(w, http.StatusBadRequest, "INVALID_UUID", "invalid worker ID", "")
+		return
+	}
+	value, err := h.store.GetWorker(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeAPIError(w, http.StatusNotFound, "WORKER_NOT_FOUND", "worker not found", "")
+		return
+	}
+	if err != nil {
+		h.internalAPIError(w, "get worker", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, value)
+}
+
+func (h *Handler) stats(w http.ResponseWriter, r *http.Request) {
+	value, err := h.store.Stats(r.Context())
+	if err != nil {
+		h.internalAPIError(w, "get stats", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, value)
 }
 
 func (h *Handler) getTask(w http.ResponseWriter, r *http.Request) {
@@ -115,6 +302,41 @@ func (h *Handler) getTask(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) internalError(w http.ResponseWriter, operation string, err error) {
 	h.logger.Printf("%s: %v", operation, err)
 	writeError(w, http.StatusInternalServerError, "internal server error")
+}
+
+func (h *Handler) internalAPIError(w http.ResponseWriter, operation string, err error) {
+	h.logger.Printf("%s: %v", operation, err)
+	writeAPIError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "internal server error", "")
+}
+
+func writeAPIError(w http.ResponseWriter, status int, code, message, parameter string) {
+	type errorBody struct {
+		Code    string            `json:"code"`
+		Message string            `json:"message"`
+		Details map[string]string `json:"details,omitempty"`
+	}
+	body := errorBody{Code: code, Message: message}
+	if parameter != "" {
+		body.Details = map[string]string{"parameter": parameter}
+	}
+	writeJSON(w, status, map[string]errorBody{"error": body})
+}
+
+func corsMiddleware(origins map[string]struct{}, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origin := r.Header.Get("Origin")
+		if _, allowed := origins[origin]; allowed && origin != "" {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Vary", "Origin")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+			if r.Method == http.MethodOptions {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func writeError(w http.ResponseWriter, status int, message string) {

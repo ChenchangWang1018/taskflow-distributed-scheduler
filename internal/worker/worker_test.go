@@ -64,6 +64,23 @@ func (s *memoryStore) List(context.Context) ([]task.Task, error) {
 	return values, nil
 }
 
+func (s *memoryStore) ListTasks(context.Context, store.ListOptions) ([]task.Task, int, error) {
+	values, err := s.List(context.Background())
+	return values, len(values), err
+}
+
+func (s *memoryStore) ListWorkers(context.Context, store.ListOptions) ([]store.WorkerRecord, int, error) {
+	return nil, 0, nil
+}
+
+func (s *memoryStore) GetWorker(context.Context, string) (store.WorkerRecord, error) {
+	return store.WorkerRecord{}, store.ErrNotFound
+}
+
+func (s *memoryStore) Stats(context.Context) (store.SystemStats, error) {
+	return store.SystemStats{}, nil
+}
+
 func (s *memoryStore) Get(_ context.Context, id string) (task.Task, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

@@ -4,7 +4,7 @@
 
 TaskFlow is a distributed asynchronous task execution system built with Go, PostgreSQL, and Redis. It separates task submission from execution, distributes queued work across independent worker processes, and prevents duplicate execution through atomic PostgreSQL task claiming.
 
-The current implementation covers Phase 1, Phase 2, Phase 3A retries, Phase 3B worker liveness detection, Phase 3C-1 abandoned-task recovery, and Phase 3C-2 per-attempt execution timeouts. It is an educational portfolio project, not a production-ready or fully fault-tolerant task platform.
+The current implementation covers Phase 1 through Phase 3C-2 reliability and Phase 4A dashboard-ready operational APIs. It is an educational portfolio project, not a production-ready or fully fault-tolerant task platform. Phase 4A provides data APIs only; the frontend dashboard is not implemented.
 
 ## Current features
 
@@ -32,6 +32,10 @@ The current implementation covers Phase 1, Phase 2, Phase 3A retries, Phase 3B w
 - Configurable per-attempt task timeouts with context-aware built-in tasks
 - Timeout retry integration and stale late-result protection
 - Healthy workers continue consuming after an individual task timeout
+- Filtered, paginated, and deterministically sorted task browsing
+- Worker list and detail APIs with current running-task counts
+- Current task, worker, and recent 24-hour summary statistics
+- Configurable origin allowlist for future frontend clients
 - Docker Compose local deployment
 - Automated Go tests, race detection, and vet verification
 
@@ -261,8 +265,52 @@ docker compose down
 | `POST` | `/api/tasks` | Validate, persist, and enqueue a task |
 | `GET` | `/api/tasks` | List tasks by newest creation time |
 | `GET` | `/api/tasks/{id}` | Retrieve one task by UUID |
+| `GET` | `/api/workers` | List and inspect worker lifecycle state |
+| `GET` | `/api/workers/{id}` | Retrieve a worker and its running-task count |
+| `GET` | `/api/stats` | Return current dashboard summary counts |
 
 Errors are returned as JSON. Unsupported task types and invalid sleep durations return `400 Bad Request`; unknown task IDs return `404 Not Found`.
+
+### Dashboard-ready collection APIs
+
+`GET /api/tasks` supports:
+
+| Parameter | Rules |
+| --- | --- |
+| `status` | Case-insensitive `PENDING`, `RUNNING`, `RETRYING`, `SUCCEEDED`, or `FAILED` |
+| `type` | Exact trimmed task type; an explicitly empty value is rejected |
+| `limit` | Integer 1–100; default 20 |
+| `offset` | Non-negative integer; default 0 |
+| `sort` | `created_at`, `updated_at`, `started_at`, `completed_at`, `status`, or `type`; default `created_at` |
+| `order` | Case-insensitive `asc` or `desc`; default `desc` |
+
+The response contains `items`, `pagination` (`limit`, `offset`, and filtered `total`), and normalized `filters`. Empty results return HTTP 200 with an empty array. Every sort adds `id` in the same direction as a deterministic secondary key.
+
+```json
+{
+  "items": [],
+  "pagination": {"limit": 20, "offset": 0, "total": 0},
+  "filters": {"status": null, "sort": "created_at", "order": "desc"}
+}
+```
+
+`GET /api/workers` uses the same pagination rules. It accepts an `ACTIVE`, `STOPPED`, or `OFFLINE` status and sorting by `started_at`, `last_seen`, `created_at`, `status`, or `hostname`. The default is `started_at desc`. List and detail records include `running_task_count`, calculated from current `RUNNING` task ownership; concurrency utilization is not returned because configured concurrency is not persisted per worker.
+
+`GET /api/stats` returns explicit counts for every current task and worker status plus `succeeded_last_24h`, `failed_last_24h`, and a UTC `generated_at`. Recent counts use terminal tasks whose `completed_at` falls within the preceding 24 hours. These are live operational values from efficient database aggregate queries, not a transactional historical snapshot, and may change immediately after the response.
+
+New Phase 4A endpoint errors use a stable shape:
+
+```json
+{
+  "error": {
+    "code": "INVALID_QUERY_PARAMETER",
+    "message": "limit must be between 1 and 100",
+    "details": {"parameter": "limit"}
+  }
+}
+```
+
+Existing task creation and task-detail errors retain their original response shape for compatibility. Unexpected database details are logged server-side and are not returned to clients.
 
 ## Configuration
 
@@ -285,6 +333,7 @@ Do not commit a real `.env` file. `.env.example` contains safe local-development
 | `WORKER_MONITOR_POLL_INTERVAL_SECONDS` | `5` | Worker monitor polling interval |
 | `TASK_RECOVERY_POLL_INTERVAL_SECONDS` | `5` | Abandoned-task recovery polling interval |
 | `TASK_DEFAULT_TIMEOUT_SECONDS` | `60` | Timeout used when a task request omits `timeout_seconds` |
+| `CORS_ALLOWED_ORIGINS` | `http://localhost:3000,http://localhost:5173` | Comma-separated exact frontend origins |
 | `TASKFLOW_HOST_PORT` | `8080` | Host port published by Compose |
 
 `WORKER_CONCURRENCY` accepts values from 1 to 100. Docker Compose reads it from the invoking environment and resolves to `2` when it is unset.
@@ -292,6 +341,10 @@ Do not commit a real `.env` file. `.env.example` contains safe local-development
 All heartbeat settings must be positive, and the offline threshold must be at least twice the heartbeat interval to reduce false positives.
 
 `TASK_DEFAULT_TIMEOUT_SECONDS` must be an integer from 1 through 3600.
+
+CORS origins must be explicit HTTP or HTTPS origins without paths, queries, or fragments. Matching requests receive `Access-Control-Allow-Origin`; unconfigured origins receive no CORS permission. Preflight supports `GET`, `POST`, and `OPTIONS` with the `Content-Type` header. Credentials and wildcard origins are not enabled.
+
+Phase 4A uses the existing `tasks_created_at_idx`, task retry index, and worker status indexes. No new index migration was added: the flexible sort choices and current portfolio-scale workload do not justify several speculative composite indexes. Filtering, sorting, pagination, counts, worker running-task aggregation, and statistics all execute in PostgreSQL rather than loading complete tables into Go.
 
 PostgreSQL applies the SQL files under `migrations/` only when a new Compose database volume is initialized.
 
@@ -482,9 +535,11 @@ The following features are not implemented:
 
 - Task leases
 - User-triggered task cancellation
-- Monitoring dashboard
-- Metrics and performance benchmarking dashboard
 - Production authentication and authorization
+- Frontend dashboard
+- Task attempt history
+- Real-time WebSocket or SSE updates
+- Historical time-series metrics
 
 Current implementation limitations:
 
@@ -538,9 +593,13 @@ Current implementation limitations:
 
 ### Phase 4 — Monitoring
 
-- [ ] Build a monitoring dashboard
-- [ ] Display task and worker state
-- [ ] Add metrics and performance benchmarking
+- [x] Add filtered, paginated task browsing APIs
+- [x] Add worker list and detail visibility
+- [x] Add current system summary statistics
+- [x] Add configurable CORS for frontend development
+- [ ] Build the frontend monitoring dashboard
+- [ ] Add real-time updates
+- [ ] Add historical metrics and performance benchmarking
 
 ### Phase 5 — Delivery improvements
 

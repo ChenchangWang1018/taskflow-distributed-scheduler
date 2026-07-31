@@ -25,12 +25,50 @@ const (
 )
 
 type WorkerRecord struct {
-	ID        string
-	Hostname  string
-	Status    WorkerStatus
-	StartedAt time.Time
-	LastSeen  time.Time
-	CreatedAt time.Time
+	ID               string       `json:"id"`
+	Hostname         string       `json:"hostname"`
+	Status           WorkerStatus `json:"status"`
+	StartedAt        time.Time    `json:"started_at"`
+	LastSeen         time.Time    `json:"last_seen"`
+	CreatedAt        time.Time    `json:"created_at"`
+	RunningTaskCount int          `json:"running_task_count"`
+}
+
+type ListOptions struct {
+	Status string
+	Type   string
+	Limit  int
+	Offset int
+	Sort   string
+	Order  string
+}
+
+type TaskStats struct {
+	Total     int `json:"total"`
+	Pending   int `json:"pending"`
+	Running   int `json:"running"`
+	Retrying  int `json:"retrying"`
+	Succeeded int `json:"succeeded"`
+	Failed    int `json:"failed"`
+}
+
+type WorkerStats struct {
+	Total   int `json:"total"`
+	Active  int `json:"active"`
+	Stopped int `json:"stopped"`
+	Offline int `json:"offline"`
+}
+
+type RecentStats struct {
+	SucceededLast24Hours int `json:"succeeded_last_24h"`
+	FailedLast24Hours    int `json:"failed_last_24h"`
+}
+
+type SystemStats struct {
+	Tasks       TaskStats   `json:"tasks"`
+	Workers     WorkerStats `json:"workers"`
+	Recent      RecentStats `json:"recent"`
+	GeneratedAt time.Time   `json:"generated_at"`
 }
 
 type RecoveredTask struct {
@@ -44,6 +82,10 @@ type RecoveredTask struct {
 type Store interface {
 	Create(context.Context, task.Task) (task.Task, error)
 	List(context.Context) ([]task.Task, error)
+	ListTasks(context.Context, ListOptions) ([]task.Task, int, error)
+	ListWorkers(context.Context, ListOptions) ([]WorkerRecord, int, error)
+	GetWorker(context.Context, string) (WorkerRecord, error)
+	Stats(context.Context) (SystemStats, error)
 	Get(context.Context, string) (task.Task, error)
 	Claim(context.Context, string, string) (task.Task, bool, error)
 	Complete(context.Context, string, string, task.Status, *string) error
@@ -119,6 +161,139 @@ func (p *Postgres) List(ctx context.Context) ([]task.Task, error) {
 		values = append(values, value)
 	}
 	return values, rows.Err()
+}
+
+var taskSortColumns = map[string]string{
+	"created_at": "created_at", "updated_at": "updated_at", "started_at": "started_at",
+	"completed_at": "completed_at", "status": "status", "type": "type",
+}
+
+var workerSortColumns = map[string]string{
+	"started_at": "worker.started_at", "last_seen": "worker.last_seen",
+	"created_at": "worker.created_at", "status": "worker.status", "hostname": "worker.hostname",
+}
+
+func sortSQL(allowed map[string]string, field, order, secondary string) (string, error) {
+	column, ok := allowed[field]
+	if !ok {
+		return "", fmt.Errorf("unsupported sort field %q", field)
+	}
+	if order != "asc" && order != "desc" {
+		return "", fmt.Errorf("unsupported sort order %q", order)
+	}
+	return column + " " + order + ", " + secondary + " " + order, nil
+}
+
+func (p *Postgres) ListTasks(ctx context.Context, options ListOptions) ([]task.Task, int, error) {
+	orderBy, err := sortSQL(taskSortColumns, options.Sort, options.Order, "id")
+	if err != nil {
+		return nil, 0, err
+	}
+	where := ` WHERE ($1 = '' OR status = $1) AND ($2 = '' OR type = $2)`
+	var total int
+	if err := p.db.QueryRowContext(ctx, `SELECT count(*) FROM tasks`+where,
+		options.Status, options.Type).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	rows, err := p.db.QueryContext(ctx, `SELECT `+columns+` FROM tasks`+where+
+		` ORDER BY `+orderBy+` LIMIT $3 OFFSET $4`,
+		options.Status, options.Type, options.Limit, options.Offset)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	items := make([]task.Task, 0)
+	for rows.Next() {
+		value, err := scanTask(rows)
+		if err != nil {
+			return nil, 0, err
+		}
+		items = append(items, value)
+	}
+	return items, total, rows.Err()
+}
+
+func (p *Postgres) ListWorkers(ctx context.Context, options ListOptions) ([]WorkerRecord, int, error) {
+	orderBy, err := sortSQL(workerSortColumns, options.Sort, options.Order, "worker.id")
+	if err != nil {
+		return nil, 0, err
+	}
+	where := ` WHERE ($1 = '' OR worker.status = $1)`
+	var total int
+	if err := p.db.QueryRowContext(ctx, `SELECT count(*) FROM workers AS worker`+where,
+		options.Status).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	rows, err := p.db.QueryContext(ctx, `SELECT worker.id::text, worker.hostname, worker.status,
+		worker.started_at, worker.last_seen, worker.created_at,
+		count(task.id) FILTER (WHERE task.status = 'RUNNING')
+		FROM workers AS worker
+		LEFT JOIN tasks AS task ON task.worker_id = worker.id AND task.status = 'RUNNING'`+
+		where+` GROUP BY worker.id ORDER BY `+orderBy+` LIMIT $2 OFFSET $3`,
+		options.Status, options.Limit, options.Offset)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	items := make([]WorkerRecord, 0)
+	for rows.Next() {
+		var value WorkerRecord
+		var status string
+		if err := rows.Scan(&value.ID, &value.Hostname, &status, &value.StartedAt,
+			&value.LastSeen, &value.CreatedAt, &value.RunningTaskCount); err != nil {
+			return nil, 0, err
+		}
+		value.Status = WorkerStatus(status)
+		items = append(items, value)
+	}
+	return items, total, rows.Err()
+}
+
+func (p *Postgres) GetWorker(ctx context.Context, id string) (WorkerRecord, error) {
+	var value WorkerRecord
+	var status string
+	err := p.db.QueryRowContext(ctx, `SELECT worker.id::text, worker.hostname, worker.status,
+		worker.started_at, worker.last_seen, worker.created_at,
+		count(task.id) FILTER (WHERE task.status = 'RUNNING')
+		FROM workers AS worker
+		LEFT JOIN tasks AS task ON task.worker_id = worker.id AND task.status = 'RUNNING'
+		WHERE worker.id = $1 GROUP BY worker.id`, id).Scan(
+		&value.ID, &value.Hostname, &status, &value.StartedAt, &value.LastSeen,
+		&value.CreatedAt, &value.RunningTaskCount)
+	if errors.Is(err, sql.ErrNoRows) {
+		return WorkerRecord{}, ErrNotFound
+	}
+	if err != nil {
+		return WorkerRecord{}, err
+	}
+	value.Status = WorkerStatus(status)
+	return value, nil
+}
+
+func (p *Postgres) Stats(ctx context.Context) (SystemStats, error) {
+	var result SystemStats
+	err := p.db.QueryRowContext(ctx, `SELECT count(*),
+		count(*) FILTER (WHERE status = 'PENDING'),
+		count(*) FILTER (WHERE status = 'RUNNING'),
+		count(*) FILTER (WHERE status = 'RETRYING'),
+		count(*) FILTER (WHERE status = 'SUCCEEDED'),
+		count(*) FILTER (WHERE status = 'FAILED'),
+		count(*) FILTER (WHERE status = 'SUCCEEDED' AND completed_at >= now() - interval '24 hours'),
+		count(*) FILTER (WHERE status = 'FAILED' AND completed_at >= now() - interval '24 hours')
+		FROM tasks`).Scan(&result.Tasks.Total, &result.Tasks.Pending, &result.Tasks.Running,
+		&result.Tasks.Retrying, &result.Tasks.Succeeded, &result.Tasks.Failed,
+		&result.Recent.SucceededLast24Hours, &result.Recent.FailedLast24Hours)
+	if err != nil {
+		return result, err
+	}
+	err = p.db.QueryRowContext(ctx, `SELECT count(*),
+		count(*) FILTER (WHERE status = 'ACTIVE'),
+		count(*) FILTER (WHERE status = 'STOPPED'),
+		count(*) FILTER (WHERE status = 'OFFLINE') FROM workers`).Scan(
+		&result.Workers.Total, &result.Workers.Active, &result.Workers.Stopped,
+		&result.Workers.Offline)
+	result.GeneratedAt = time.Now().UTC()
+	return result, err
 }
 
 func (p *Postgres) Get(ctx context.Context, id string) (task.Task, error) {

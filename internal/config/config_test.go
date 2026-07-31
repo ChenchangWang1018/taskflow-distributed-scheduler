@@ -46,6 +46,28 @@ func TestTaskDefaultTimeoutValidation(t *testing.T) {
 	}
 }
 
+func TestCORSAllowedOrigins(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://example")
+	t.Setenv("CORS_ALLOWED_ORIGINS", " http://localhost:3000,https://dashboard.example ")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.CORSAllowedOrigins) != 2 ||
+		cfg.CORSAllowedOrigins[0] != "http://localhost:3000" ||
+		cfg.CORSAllowedOrigins[1] != "https://dashboard.example" {
+		t.Fatalf("origins = %#v", cfg.CORSAllowedOrigins)
+	}
+	for _, value := range []string{"*", "localhost:3000", "http://localhost:3000/path"} {
+		t.Run(value, func(t *testing.T) {
+			t.Setenv("CORS_ALLOWED_ORIGINS", value)
+			if _, err := Load(); err == nil {
+				t.Fatalf("invalid origins %q accepted", value)
+			}
+		})
+	}
+}
+
 func TestRecoveryPollIntervalValidation(t *testing.T) {
 	t.Setenv("DATABASE_URL", "postgres://example")
 	t.Setenv("TASK_RECOVERY_POLL_INTERVAL_SECONDS", "0")

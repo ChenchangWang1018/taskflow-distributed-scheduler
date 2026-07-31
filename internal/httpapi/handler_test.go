@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -18,6 +20,9 @@ import (
 type fakeStore struct {
 	created task.Task
 	tasks   []task.Task
+	workers []store.WorkerRecord
+	stats   store.SystemStats
+	err     error
 }
 
 func (f *fakeStore) Create(_ context.Context, value task.Task) (task.Task, error) {
@@ -25,6 +30,64 @@ func (f *fakeStore) Create(_ context.Context, value task.Task) (task.Task, error
 	return value, nil
 }
 func (f *fakeStore) List(context.Context) ([]task.Task, error) { return f.tasks, nil }
+func (f *fakeStore) ListTasks(_ context.Context, options store.ListOptions) ([]task.Task, int, error) {
+	if f.err != nil {
+		return nil, 0, f.err
+	}
+	items := make([]task.Task, 0)
+	for _, value := range f.tasks {
+		if options.Status != "" && string(value.Status) != options.Status {
+			continue
+		}
+		if options.Type != "" && value.Type != options.Type {
+			continue
+		}
+		items = append(items, value)
+	}
+	total := len(items)
+	if options.Offset >= len(items) {
+		return []task.Task{}, total, nil
+	}
+	items = items[options.Offset:]
+	if len(items) > options.Limit {
+		items = items[:options.Limit]
+	}
+	return items, total, nil
+}
+func (f *fakeStore) ListWorkers(_ context.Context, options store.ListOptions) ([]store.WorkerRecord, int, error) {
+	if f.err != nil {
+		return nil, 0, f.err
+	}
+	items := make([]store.WorkerRecord, 0)
+	for _, value := range f.workers {
+		if options.Status == "" || string(value.Status) == options.Status {
+			items = append(items, value)
+		}
+	}
+	total := len(items)
+	if options.Offset >= len(items) {
+		return []store.WorkerRecord{}, total, nil
+	}
+	items = items[options.Offset:]
+	if len(items) > options.Limit {
+		items = items[:options.Limit]
+	}
+	return items, total, nil
+}
+func (f *fakeStore) GetWorker(_ context.Context, id string) (store.WorkerRecord, error) {
+	if f.err != nil {
+		return store.WorkerRecord{}, f.err
+	}
+	for _, value := range f.workers {
+		if value.ID == id {
+			return value, nil
+		}
+	}
+	return store.WorkerRecord{}, store.ErrNotFound
+}
+func (f *fakeStore) Stats(context.Context) (store.SystemStats, error) {
+	return f.stats, f.err
+}
 func (f *fakeStore) Get(_ context.Context, id string) (task.Task, error) {
 	for _, value := range f.tasks {
 		if value.ID == id {
@@ -159,5 +222,224 @@ func TestCreateTaskTimeoutValidationAndDefault(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestTaskListQueryValidation(t *testing.T) {
+	validSorts := []string{"created_at", "updated_at", "started_at", "completed_at", "status", "type"}
+	tests := []struct {
+		query string
+		code  int
+	}{
+		{"", http.StatusOK},
+		{"?limit=1&offset=0", http.StatusOK},
+		{"?limit=100&offset=2", http.StatusOK},
+		{"?limit=0", http.StatusBadRequest},
+		{"?limit=101", http.StatusBadRequest},
+		{"?limit=nope", http.StatusBadRequest},
+		{"?offset=-1", http.StatusBadRequest},
+		{"?offset=nope", http.StatusBadRequest},
+		{"?status=failed", http.StatusOK},
+		{"?status=INVALID", http.StatusBadRequest},
+		{"?type=sleep", http.StatusOK},
+		{"?type=", http.StatusBadRequest},
+		{"?order=ASC", http.StatusOK},
+		{"?order=desc", http.StatusOK},
+		{"?order=sideways", http.StatusBadRequest},
+		{"?sort=invalid", http.StatusBadRequest},
+	}
+	for _, sort := range validSorts {
+		tests = append(tests, struct {
+			query string
+			code  int
+		}{"?sort=" + sort, http.StatusOK})
+	}
+	for _, test := range tests {
+		t.Run(test.query, func(t *testing.T) {
+			handler := NewHandler(&fakeStore{}, &fakeQueue{}, log.New(io.Discard, "", 0))
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/tasks"+test.query, nil))
+			if response.Code != test.code {
+				t.Fatalf("status = %d, want %d; body=%s", response.Code, test.code, response.Body.String())
+			}
+			if response.Header().Get("Content-Type") != "application/json" {
+				t.Fatalf("content type = %q", response.Header().Get("Content-Type"))
+			}
+		})
+	}
+}
+
+func TestTaskListResponsePaginationAndFilteredTotal(t *testing.T) {
+	tasks := &fakeStore{tasks: []task.Task{
+		{ID: "one", Type: "sleep", Status: task.StatusFailed},
+		{ID: "two", Type: "sleep", Status: task.StatusSucceeded},
+		{ID: "three", Type: "flaky", Status: task.StatusFailed},
+	}}
+	handler := NewHandler(tasks, &fakeQueue{}, log.New(io.Discard, "", 0))
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(
+		http.MethodGet, "/api/tasks?status=failed&type=sleep&limit=1&offset=0", nil,
+	))
+	var body listResponse[task.Task]
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if response.Code != http.StatusOK || len(body.Items) != 1 ||
+		body.Pagination.Total != 1 || body.Pagination.Limit != 1 {
+		t.Fatalf("unexpected list response: %#v", body)
+	}
+}
+
+func TestTaskListEmptyResult(t *testing.T) {
+	handler := NewHandler(&fakeStore{}, &fakeQueue{}, log.New(io.Discard, "", 0))
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/tasks", nil))
+	var body listResponse[task.Task]
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if response.Code != http.StatusOK || body.Items == nil || len(body.Items) != 0 || body.Pagination.Total != 0 {
+		t.Fatalf("unexpected empty response: %#v", body)
+	}
+}
+
+func TestExistingTaskDetailStillWorks(t *testing.T) {
+	id := "00000000-0000-4000-8000-000000000001"
+	handler := NewHandler(&fakeStore{tasks: []task.Task{{ID: id, Type: "sleep"}}},
+		&fakeQueue{}, log.New(io.Discard, "", 0))
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/tasks/"+id, nil))
+	if response.Code != http.StatusOK {
+		t.Fatalf("status = %d; body=%s", response.Code, response.Body.String())
+	}
+}
+
+func TestWorkerEndpoints(t *testing.T) {
+	id := "00000000-0000-4000-8000-000000000002"
+	workers := []store.WorkerRecord{{
+		ID: id, Hostname: "worker-1", Status: store.WorkerActive, RunningTaskCount: 2,
+	}}
+	handler := NewHandler(&fakeStore{workers: workers}, &fakeQueue{}, log.New(io.Discard, "", 0))
+	for _, path := range []string{
+		"/api/workers",
+		"/api/workers?status=active&limit=1&offset=0&sort=last_seen&order=asc",
+		"/api/workers/" + id,
+	} {
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
+		if response.Code != http.StatusOK {
+			t.Fatalf("%s status = %d; body=%s", path, response.Code, response.Body.String())
+		}
+		if path == "/api/workers/"+id {
+			var value store.WorkerRecord
+			if err := json.Unmarshal(response.Body.Bytes(), &value); err != nil {
+				t.Fatal(err)
+			}
+			if value.RunningTaskCount != 2 {
+				t.Fatalf("running_task_count = %d", value.RunningTaskCount)
+			}
+		}
+	}
+}
+
+func TestWorkerEndpointErrors(t *testing.T) {
+	handler := NewHandler(&fakeStore{}, &fakeQueue{}, log.New(io.Discard, "", 0))
+	tests := []struct {
+		path string
+		code int
+	}{
+		{"/api/workers?status=unknown", http.StatusBadRequest},
+		{"/api/workers?limit=0", http.StatusBadRequest},
+		{"/api/workers/not-a-uuid", http.StatusBadRequest},
+		{"/api/workers/00000000-0000-4000-8000-000000000099", http.StatusNotFound},
+	}
+	for _, test := range tests {
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, test.path, nil))
+		if response.Code != test.code {
+			t.Fatalf("%s status = %d, want %d", test.path, response.Code, test.code)
+		}
+		var body map[string]map[string]any
+		if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		if body["error"]["code"] == "" || body["error"]["message"] == "" {
+			t.Fatalf("missing error contract: %s", response.Body.String())
+		}
+	}
+}
+
+func TestStatsEndpointIncludesZeroCountsAndRFC3339Time(t *testing.T) {
+	now := time.Now().UTC()
+	stats := store.SystemStats{
+		Tasks:       store.TaskStats{Total: 9, Succeeded: 6, Failed: 3},
+		Workers:     store.WorkerStats{Total: 2, Active: 1, Offline: 1},
+		Recent:      store.RecentStats{SucceededLast24Hours: 4, FailedLast24Hours: 2},
+		GeneratedAt: now,
+	}
+	handler := NewHandler(&fakeStore{stats: stats}, &fakeQueue{}, log.New(io.Discard, "", 0))
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/stats", nil))
+	if response.Code != http.StatusOK {
+		t.Fatalf("status = %d", response.Code)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	tasks := body["tasks"].(map[string]any)
+	for _, key := range []string{"total", "pending", "running", "retrying", "succeeded", "failed"} {
+		if _, ok := tasks[key]; !ok {
+			t.Fatalf("missing task statistic %q", key)
+		}
+	}
+	if tasks["total"] != float64(9) || tasks["succeeded"] != float64(6) {
+		t.Fatalf("incorrect task counts: %#v", tasks)
+	}
+	recent := body["recent"].(map[string]any)
+	if recent["succeeded_last_24h"] != float64(4) || recent["failed_last_24h"] != float64(2) {
+		t.Fatalf("incorrect recent counts: %#v", recent)
+	}
+	if _, err := time.Parse(time.RFC3339Nano, body["generated_at"].(string)); err != nil {
+		t.Fatalf("generated_at: %v", err)
+	}
+}
+
+func TestInternalAPIErrorDoesNotLeakDatabaseError(t *testing.T) {
+	handler := NewHandler(&fakeStore{err: errors.New("secret SQL detail")},
+		&fakeQueue{}, log.New(io.Discard, "", 0))
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/stats", nil))
+	if response.Code != http.StatusInternalServerError ||
+		strings.Contains(response.Body.String(), "secret SQL detail") {
+		t.Fatalf("unexpected response: %d %s", response.Code, response.Body.String())
+	}
+}
+
+func TestCORS(t *testing.T) {
+	handler := NewHandlerWithConfig(&fakeStore{}, &fakeQueue{}, log.New(io.Discard, "", 0),
+		60, []string{"http://localhost:3000"})
+	allowed := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodGet, "/api/stats", nil)
+	request.Header.Set("Origin", "http://localhost:3000")
+	handler.ServeHTTP(allowed, request)
+	if allowed.Header().Get("Access-Control-Allow-Origin") != "http://localhost:3000" {
+		t.Fatal("configured origin was not allowed")
+	}
+	blocked := httptest.NewRecorder()
+	request = httptest.NewRequest(http.MethodGet, "/api/stats", nil)
+	request.Header.Set("Origin", "http://evil.example")
+	handler.ServeHTTP(blocked, request)
+	if blocked.Header().Get("Access-Control-Allow-Origin") != "" {
+		t.Fatal("unconfigured origin was allowed")
+	}
+	preflight := httptest.NewRecorder()
+	request = httptest.NewRequest(http.MethodOptions, "/api/tasks", nil)
+	request.Header.Set("Origin", "http://localhost:3000")
+	request.Header.Set("Access-Control-Request-Method", "GET")
+	handler.ServeHTTP(preflight, request)
+	if preflight.Code != http.StatusNoContent ||
+		preflight.Header().Get("Access-Control-Allow-Credentials") != "" {
+		t.Fatalf("unsafe or failed preflight: %#v", preflight.Result().Header)
 	}
 }

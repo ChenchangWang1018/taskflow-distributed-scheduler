@@ -3,8 +3,10 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -24,6 +26,7 @@ type Config struct {
 	MonitorPollInterval  time.Duration
 	RecoveryPollInterval time.Duration
 	TaskDefaultTimeout   time.Duration
+	CORSAllowedOrigins   []string
 }
 
 func Load() (Config, error) {
@@ -93,7 +96,35 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	cfg.TaskDefaultTimeout = taskDefaultTimeout
+	origins, err := parseOrigins(envOrDefault(
+		"CORS_ALLOWED_ORIGINS",
+		"http://localhost:3000,http://localhost:5173",
+	))
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.CORSAllowedOrigins = origins
 	return cfg, nil
+}
+
+func parseOrigins(value string) ([]string, error) {
+	parts := strings.Split(value, ",")
+	origins := make([]string, 0, len(parts))
+	seen := make(map[string]struct{})
+	for _, part := range parts {
+		origin := strings.TrimSpace(part)
+		parsed, err := url.Parse(origin)
+		if err != nil || parsed.Scheme == "" || parsed.Host == "" ||
+			(parsed.Scheme != "http" && parsed.Scheme != "https") ||
+			parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" {
+			return nil, fmt.Errorf("CORS_ALLOWED_ORIGINS contains invalid origin %q", origin)
+		}
+		if _, ok := seen[origin]; !ok {
+			seen[origin] = struct{}{}
+			origins = append(origins, origin)
+		}
+	}
+	return origins, nil
 }
 
 func boundedSeconds(key string, fallback, minimum, maximum int) (time.Duration, error) {

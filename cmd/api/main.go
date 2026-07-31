@@ -35,8 +35,12 @@ func main() {
 		logger.Fatalf("connect to Redis: %v", err)
 	}
 	server := &http.Server{
-		Addr:              ":" + cfg.APIPort,
-		Handler:           httpapi.NewHandler(tasks, tasksQueue, logger, int(cfg.TaskDefaultTimeout/time.Second)),
+		Addr: ":" + cfg.APIPort,
+		Handler: httpapi.NewHandlerWithConfig(
+			tasks, tasksQueue, logger,
+			int(cfg.TaskDefaultTimeout/time.Second),
+			cfg.CORSAllowedOrigins,
+		),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      10 * time.Second,
