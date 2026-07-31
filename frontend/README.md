@@ -1,6 +1,6 @@
 # TaskFlow dashboard
 
-Phase 4D-3 adds the complete task exploration workflow while preserving the responsive shell and live Overview. Users can filter and paginate tasks, inspect task metadata and payloads, review persisted attempt timelines, and cancel individual pending, retrying, or running tasks. Workers remains an intentional placeholder for a later phase.
+Phase 4D-4 completes the fleet-observability workflow while preserving the live Overview and task operations. Users can filter and paginate Workers, inspect heartbeat freshness and lifecycle metadata, and navigate from a Worker's current RUNNING tasks to Task Detail.
 
 ## Development
 
@@ -25,10 +25,11 @@ Available routes:
 - `/` — live system Overview
 - `/tasks` — live task explorer with URL-synchronized filters, sorting, and pagination
 - `/tasks/:taskId` — task metadata, payload, attempt timeline, and cancellation
-- `/workers` — placeholder
+- `/workers` — live fleet explorer with URL-synchronized filtering, sorting, and pagination
+- `/workers/:workerId` — Worker health, metadata, and current workload
 - any other path — not-found page
 
-The Overview requests `GET /api/stats` and recent tasks every three seconds, and the latest 100 workers every five seconds. The Tasks page polls every three seconds. Active task detail and attempt history poll every 1.5 seconds; terminal task polling stops. Prior values remain visible during background refresh.
+The Overview requests `GET /api/stats` and recent tasks every three seconds, and the latest 100 workers every five seconds. The Tasks page polls every three seconds. Active task detail and attempt history poll every 1.5 seconds. The Workers list polls every five seconds; ACTIVE Worker metadata and current workload poll every 2.5 seconds. Terminal task and Worker detail polling stops. Prior values remain visible during background refresh.
 
 ## Commands
 
@@ -44,8 +45,10 @@ The stack is React, TypeScript, Vite, Tailwind CSS, React Router, TanStack Query
 
 ## Current scope
 
-Implemented: application shell, enhanced Overview, full Tasks page, URL-backed filtering/sorting/pagination, responsive task rows, Task Detail metadata, safe payload inspection, attempt timeline, copy feedback, and individual task cancellation.
+Implemented: application shell, enhanced Overview, full Tasks and Workers explorers, URL-backed filtering/sorting/pagination, Task and Worker Detail, payload inspection, attempt timeline, heartbeat freshness, Worker health summaries, current Worker workload, copy feedback, cross-navigation, and individual task cancellation.
 
 Cancellation is immediate for `PENDING` and `RETRYING` tasks and cooperative for `RUNNING` tasks. It cannot guarantee reversal of external side effects already produced by an attempt.
 
-Not implemented: task creation UI, the full worker page, bulk actions, WebSocket/SSE, authentication, or production deployment hardening.
+Worker views are observational only. Restart, stop, drain, delete, and historical Worker activity are not exposed.
+
+Not implemented: task creation UI, bulk actions, WebSocket/SSE, authentication, or production deployment hardening.

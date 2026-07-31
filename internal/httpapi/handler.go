@@ -203,7 +203,7 @@ func (h *Handler) listTasks(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, listResponse[task.Task]{
 		Items:      values,
 		Pagination: pagination{Limit: options.Limit, Offset: options.Offset, Total: total},
-		Filters: filters{Status: nullable(options.Status), Type: nullable(options.Type),
+		Filters: filters{Status: nullable(options.Status), Type: nullable(options.Type), WorkerID: nullable(options.WorkerID),
 			Sort: options.Sort, Order: options.Order},
 	})
 }
@@ -221,10 +221,11 @@ type pagination struct {
 }
 
 type filters struct {
-	Status *string `json:"status"`
-	Type   *string `json:"type,omitempty"`
-	Sort   string  `json:"sort"`
-	Order  string  `json:"order"`
+	Status   *string `json:"status"`
+	Type     *string `json:"type,omitempty"`
+	WorkerID *string `json:"worker_id,omitempty"`
+	Sort     string  `json:"sort"`
+	Order    string  `json:"order"`
 }
 
 type queryError struct {
@@ -271,6 +272,12 @@ func parseListOptions(values url.Values, tasks bool) (store.ListOptions, *queryE
 		options.Type = strings.TrimSpace(values.Get("type"))
 		if options.Type == "" {
 			return options, &queryError{"INVALID_QUERY_PARAMETER", "type must not be empty", "type"}
+		}
+	}
+	if tasks && values.Has("worker_id") {
+		options.WorkerID = strings.ToLower(strings.TrimSpace(values.Get("worker_id")))
+		if !validUUID(options.WorkerID) {
+			return options, &queryError{"INVALID_UUID", "invalid worker ID", "worker_id"}
 		}
 	}
 	if values.Has("sort") {

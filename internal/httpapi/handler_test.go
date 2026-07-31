@@ -43,6 +43,9 @@ func (f *fakeStore) ListTasks(_ context.Context, options store.ListOptions) ([]t
 		if options.Type != "" && value.Type != options.Type {
 			continue
 		}
+		if options.WorkerID != "" && (value.WorkerID == nil || *value.WorkerID != options.WorkerID) {
+			continue
+		}
 		items = append(items, value)
 	}
 	total := len(items)
@@ -347,6 +350,32 @@ func TestTaskListEmptyResult(t *testing.T) {
 	}
 	if response.Code != http.StatusOK || body.Items == nil || len(body.Items) != 0 || body.Pagination.Total != 0 {
 		t.Fatalf("unexpected empty response: %#v", body)
+	}
+}
+
+func TestTaskListFiltersByWorkerID(t *testing.T) {
+	workerID := "00000000-0000-4000-8000-000000000020"
+	otherWorkerID := "00000000-0000-4000-8000-000000000021"
+	handler := NewHandler(&fakeStore{tasks: []task.Task{
+		{ID: "one", Type: "sleep", Status: task.StatusRunning, WorkerID: &workerID},
+		{ID: "two", Type: "sleep", Status: task.StatusRunning, WorkerID: &otherWorkerID},
+	}}, &fakeQueue{}, log.New(io.Discard, "", 0))
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet,
+		"/api/tasks?status=RUNNING&worker_id="+workerID, nil))
+	var body listResponse[task.Task]
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if response.Code != http.StatusOK || len(body.Items) != 1 || body.Items[0].ID != "one" ||
+		body.Filters.WorkerID == nil || *body.Filters.WorkerID != workerID {
+		t.Fatalf("unexpected worker task filter response: %#v", body)
+	}
+
+	invalid := httptest.NewRecorder()
+	handler.ServeHTTP(invalid, httptest.NewRequest(http.MethodGet, "/api/tasks?worker_id=bad", nil))
+	if invalid.Code != http.StatusBadRequest {
+		t.Fatalf("invalid worker ID status = %d", invalid.Code)
 	}
 }
 

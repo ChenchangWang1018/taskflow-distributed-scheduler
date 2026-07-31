@@ -35,12 +35,13 @@ type WorkerRecord struct {
 }
 
 type ListOptions struct {
-	Status string
-	Type   string
-	Limit  int
-	Offset int
-	Sort   string
-	Order  string
+	Status   string
+	Type     string
+	WorkerID string
+	Limit    int
+	Offset   int
+	Sort     string
+	Order    string
 }
 
 type TaskStats struct {
@@ -204,15 +205,16 @@ func (p *Postgres) ListTasks(ctx context.Context, options ListOptions) ([]task.T
 	if err != nil {
 		return nil, 0, err
 	}
-	where := ` WHERE ($1 = '' OR status = $1) AND ($2 = '' OR type = $2)`
+	where := ` WHERE ($1 = '' OR status = $1) AND ($2 = '' OR type = $2)
+		AND ($3 = '' OR worker_id = $3::uuid)`
 	var total int
 	if err := p.db.QueryRowContext(ctx, `SELECT count(*) FROM tasks`+where,
-		options.Status, options.Type).Scan(&total); err != nil {
+		options.Status, options.Type, options.WorkerID).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 	rows, err := p.db.QueryContext(ctx, `SELECT `+columns+` FROM tasks`+where+
-		` ORDER BY `+orderBy+` LIMIT $3 OFFSET $4`,
-		options.Status, options.Type, options.Limit, options.Offset)
+		` ORDER BY `+orderBy+` LIMIT $4 OFFSET $5`,
+		options.Status, options.Type, options.WorkerID, options.Limit, options.Offset)
 	if err != nil {
 		return nil, 0, err
 	}

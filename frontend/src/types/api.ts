@@ -47,6 +47,7 @@ export interface Pagination {
 export interface ListFilters {
   status: string | null
   type?: string | null
+  worker_id?: string | null
   sort: string
   order: string
 }

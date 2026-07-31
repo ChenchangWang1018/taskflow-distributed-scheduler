@@ -31,6 +31,13 @@ describe('TaskDetailPage', () => {
     expect(screen.getByRole('button', { name: 'Cancel task' })).toBeEnabled()
   })
 
+  it('links current Worker ownership to Worker Detail', () => {
+    const workerId = '22222222-2222-4222-8222-222222222222'
+    ;(useTask as Mock).mockReturnValue(taskQuery({ ...task, worker_id: workerId }))
+    renderPage()
+    expect(screen.getByRole('link', { name: /22222222/ })).toHaveAttribute('href', `/workers/${workerId}`)
+  })
+
   it('disables cancellation for terminal tasks', () => {
     ;(useTask as Mock).mockReturnValue(taskQuery({ ...task, status: 'SUCCEEDED', completed_at: '2026-01-01T00:00:02Z' }))
     renderPage()
