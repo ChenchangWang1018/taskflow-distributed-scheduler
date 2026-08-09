@@ -4,6 +4,16 @@ TaskFlow is a distributed asynchronous task scheduler built with Go, PostgreSQL,
 
 This repository is an educational portfolio project. It models important distributed-systems failure modes and race conditions, but it is not a hardened production task platform.
 
+## Live Demo
+
+**[Open the live TaskFlow dashboard](https://taskflow-web-nqi4mka4qq-uw.a.run.app)**
+
+The public dashboard is deployed on Google Cloud. The React frontend is served by
+Nginx on Cloud Run, while the Go API, PostgreSQL, Redis, worker, scheduler,
+monitor, and recovery services run on a private Compute Engine VM with no
+external IPv4 address. Cloud Run reaches the API through private VPC networking.
+
+
 ## Key features
 
 ### Distributed execution
@@ -76,6 +86,22 @@ A normal task moves through the system as follows:
 4. The claim increments `attempt_count`, assigns `tasks.worker_id`, and creates the matching `RUNNING` attempt in the same PostgreSQL statement.
 5. Success, failure, timeout, cancellation, retry scheduling, and recovery use status/owner/attempt guards so stale processes cannot overwrite newer state.
 6. The dashboard observes the persisted state through bounded polling rather than WebSocket or SSE connections.
+
+## Live Deployment Architecture
+
+The live portfolio deployment exposes only the web entry point publicly while keeping the backend VM private.
+
+Traffic path: **Public browser → Cloud Run (React + Nginx) → Direct VPC → private Compute Engine API → PostgreSQL / Redis / workers.**
+
+Deployment characteristics:
+
+- **Cloud Run** serves the production React build through Nginx and provides the public HTTPS endpoint.
+- **Nginx** serves SPA routes and reverse-proxies `/api/*` and `/health` to the private backend.
+- **Compute Engine** hosts the Dockerized backend stack on a private VM without an external IPv4 address.
+- **Direct VPC networking** carries Cloud Run-to-API traffic over the Google Cloud VPC.
+- **Docker Compose** runs PostgreSQL, Redis, API, worker, scheduler, monitor, and recovery services on the VM.
+- The live demo uses one worker with bounded concurrency to fit the small portfolio VM footprint.
+
 
 ## Task and attempt lifecycle
 
